@@ -35,6 +35,11 @@ MAX_CONCURRENT_REQUESTS = 1
 # Granular timeouts
 HTTP_TIMEOUT_TOTAL = 20
 HTTP_TIMEOUT_CONNECT = 10
+# The C2C subscription POST is intrinsically slow: the Legrand cloud validates
+# the webhook endpoint (calls it) before answering, routinely exceeding the
+# standard 20s. Give that one call a longer ceiling; its retries are owned by
+# the C2C backoff schedule (see _schedule_c2c_retry), not the HTTP layer.
+HTTP_TIMEOUT_SUBSCRIPTION = 45
 
 # Proactive token refresh: renew the access token this many seconds before it
 # actually expires. Absorbs host-clock skew and in-flight latency, and — because
@@ -260,11 +265,18 @@ class X8000Api:
             pass
 
     async def _async_request(
-        self, method: str, url: str, payload: dict | None = None
+        self, method: str, url: str, payload: dict | None = None,
+        *, timeout: float | None = None, retry_on_timeout: bool = True,
     ) -> dict[str, Any]:
         """
         Wrapper for all API calls.
         Handles Rate Limiting, Session reuse, Retries, and Stats.
+
+        timeout: per-call total-timeout override (seconds); defaults to
+            HTTP_TIMEOUT_TOTAL when None.
+        retry_on_timeout: when False, a timeout is not retried at this layer and
+            raises immediately, so a caller with its own backoff (the C2C
+            subscription) doesn't stack a long timeout on top of max_attempts.
         """
         if self.auth_broken:
             _LOGGER.warning("Authentication previously broken. Skipping request to %s", url)
@@ -309,7 +321,7 @@ class X8000Api:
                     request_args = {
                         "headers": self.header,
                         "timeout": aiohttp.ClientTimeout(
-                            total=HTTP_TIMEOUT_TOTAL, 
+                            total=timeout if timeout is not None else HTTP_TIMEOUT_TOTAL,
                             connect=HTTP_TIMEOUT_CONNECT
                         )
                     }
@@ -405,15 +417,26 @@ class X8000Api:
                         self.api_other_fail_count += 1
                         raise X8000ApiError(f"HTTP Client Error {status_code}: {content}")
 
-                except aiohttp.ClientError as e:
-                    _LOGGER.error("Network error during request to %s: %s", url, e)
-                    if attempts < max_attempts:
+                except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                    # asyncio.TimeoutError is what aiohttp raises on the total/
+                    # connect timeout (its str() is empty -> use %r for a useful
+                    # log). Both are transient network conditions: retriable with
+                    # backoff, NOT an "unexpected error" worth a stack trace. Note
+                    # this does not swallow a genuine task cancellation, which is
+                    # CancelledError (a BaseException, not caught here).
+                    is_timeout = isinstance(e, asyncio.TimeoutError)
+                    # A caller with its own backoff can opt out of retrying a
+                    # timeout here, so a long per-call timeout isn't multiplied by
+                    # max_attempts (which would block setup for minutes).
+                    give_up = attempts >= max_attempts or (is_timeout and not retry_on_timeout)
+                    _LOGGER.warning("Network error during request to %s: %r", url, e)
+                    if not give_up:
                         _LOGGER.debug("Network error. Sleeping %s seconds...", current_delay)
                         await asyncio.sleep(current_delay)
                         current_delay *= 2
                     else:
                         self.api_other_fail_count += 1
-                        raise X8000ApiError(f"Network error: {e}")
+                        raise X8000ApiError(f"Network error: {e!r}")
                 except Exception as e:
                     if isinstance(e, X8000ApiError):
                         raise e
@@ -570,7 +593,13 @@ class X8000Api:
 
     async def set_subscribe_c2c_notifications(self, plant_id: str, data: dict[str, Any]) -> dict[str, Any]:
         url = f"{DEFAULT_API_BASE_URL}{THERMOSTAT_API_ENDPOINT}{PLANTS}/{plant_id}/subscription"
-        return await self._async_request("POST", url, payload=data)
+        # Longer ceiling for the slow webhook-validating POST; timeout retries are
+        # owned by the C2C backoff (_schedule_c2c_retry), not the HTTP layer, so a
+        # 45s wait isn't multiplied by max_attempts and doesn't block setup.
+        return await self._async_request(
+            "POST", url, payload=data,
+            timeout=HTTP_TIMEOUT_SUBSCRIPTION, retry_on_timeout=False,
+        )
 
     # Manual cleanup only (see note above get_subscriptions_c2c_notifications).
     async def delete_subscribe_c2c_notifications(self, plant_id: str, subscription_id: str) -> dict[str, Any]:

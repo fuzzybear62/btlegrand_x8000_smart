@@ -126,6 +126,15 @@ switch, button.
 - Request loop status handling: 401 → locked refresh (`:241`), 429 →
   `RateLimitError` (`:262`), 5xx → retry. The double-checked lock compares
   against a `sent_token` snapshot.
+- Network/timeout handling: `aiohttp.ClientError` **and** `asyncio.TimeoutError`
+  (the total-timeout the aiohttp `ClientTimeout` raises) are caught together as
+  transient conditions — one-line `WARNING` + retry with backoff, never a
+  `_LOGGER.exception` traceback (that path is reserved for genuinely unexpected
+  errors). `_async_request` takes per-call `timeout` (default `HTTP_TIMEOUT_TOTAL`
+  20s) and `retry_on_timeout` overrides. `set_subscribe_c2c_notifications` uses
+  `HTTP_TIMEOUT_SUBSCRIPTION` (45s) + `retry_on_timeout=False` — the slow
+  webhook-validating POST gets a longer ceiling without multiplying it by
+  `max_attempts`; its retries are owned by the C2C backoff (`_schedule_c2c_retry`).
 - Exceptions: `X8000ApiError` (base), `RateLimitError`, `AuthError`,
   `AuthBrokenError`, `AuthRetryableError`.
 - Command write: `set_chronothermostat_status(plant_id, topology_id, payload)`

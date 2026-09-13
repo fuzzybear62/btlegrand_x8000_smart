@@ -59,7 +59,7 @@ async def _async_subscribe_c2c_plants(api, plant_ids, webhook_url):
                 failed.add(plant_id)
         except Exception as e:
             # Log error but don't stop the setup process
-            _LOGGER.error("Error subscribing C2C for Plant %s: %s", plant_id, e)
+            _LOGGER.error("Error subscribing C2C for Plant %s: %r", plant_id, e)
             failed.add(plant_id)
     return failed
 

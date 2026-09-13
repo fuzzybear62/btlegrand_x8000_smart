@@ -3,6 +3,23 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [1.5.12] - 2026-09-13
+
+### Fixed
+- **C2C subscription timeouts no longer spam error tracebacks.** The subscription
+  POST is validated by the Legrand cloud calling back the webhook URL, which
+  routinely takes longer than the standard 20s timeout. Previously the resulting
+  `asyncio.TimeoutError` fell through to the catch-all handler and was logged as
+  an "Unexpected error" with a full stack trace (and an empty error message),
+  without any retry. It is now handled as a transient network condition: a single
+  one-line `WARNING` and a clean `X8000ApiError`, no traceback.
+- **Longer, non-multiplied timeout for the subscription call.** The subscription
+  POST now uses a dedicated 45s ceiling (`HTTP_TIMEOUT_SUBSCRIPTION`) and opts out
+  of the HTTP-layer retry loop, so the wait isn't multiplied by `max_attempts`
+  (which would block setup for minutes). Retries stay owned by the existing C2C
+  backoff schedule (60s → 120s → 300s → 600s×3). Other API calls are unchanged
+  (20s + exponential retry).
+
 ## [1.5.11] - 2026-09-07
 
 ### Added
@@ -35,6 +52,7 @@ First tagged release (HACS-installable).
   is active. Polling remains active throughout; the pending retry timer is
   cancelled on unload.
 
+[1.5.12]: https://github.com/fuzzybear62/btlegrand_x8000_smart/releases/tag/v1.5.12
 [1.5.11]: https://github.com/fuzzybear62/btlegrand_x8000_smart/releases/tag/v1.5.11
 [1.5.10]: https://github.com/fuzzybear62/btlegrand_x8000_smart/releases/tag/v1.5.10
 [1.5.9]: https://github.com/fuzzybear62/btlegrand_x8000_smart/releases/tag/v1.5.9
