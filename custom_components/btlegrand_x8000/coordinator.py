@@ -19,6 +19,7 @@ from .api import (
     AuthError,
     AuthBrokenError,
     AuthRetryableError,
+    GatewayOfflineError,
     X8000ApiError,
     _RefreshResult,
 )
@@ -72,7 +73,12 @@ class X8000Coordinator(DataUpdateCoordinator):
         self.api = api
         self.entry = entry
         self.plant_map: dict[str, list[str]] = {}
-        
+        # topology_id -> user-facing thermostat name, for log lines.
+        self.topology_names: dict[str, str] = {}
+        # Thermostats whose gateway the Legrand cloud reports offline. Log only
+        # on transitions; their last-known data is dropped so they go unavailable.
+        self.offline_topologies: set[str] = set()
+
         # Load tuning configuration from entry.options (falling back to defaults).
 
         # 1. Update Interval (Normal polling)
@@ -123,6 +129,7 @@ class X8000Coordinator(DataUpdateCoordinator):
                 if plant_id not in self.plant_map:
                     self.plant_map[plant_id] = []
                 self.plant_map[plant_id].append(topology_id)
+                self.topology_names[topology_id] = thermo_data.get("name") or topology_id
 
         super().__init__(
             hass,
@@ -348,6 +355,7 @@ class X8000Coordinator(DataUpdateCoordinator):
 
                         chrono_list = response.get("data", {}).get("chronothermostats", [])
                         if chrono_list:
+                            self._mark_gateway_online(topology_id, "poll")
                             # Save data using the flat topology_id key
                             data[topology_id] = chrono_list[0]
                             # Update timestamp for Smart Polling
@@ -361,12 +369,12 @@ class X8000Coordinator(DataUpdateCoordinator):
                             _LOGGER.warning(
                                 "Empty chronothermostat payload for %s (HTTP 200, no data). "
                                 "Keeping last-known state.",
-                                topology_id
+                                self._label(topology_id)
                             )
                     else:
                         _LOGGER.warning(
-                            "Update failed for %s. Status code: %s", 
-                            topology_id, 
+                            "Update failed for %s. Status code: %s",
+                            self._label(topology_id),
                             status_code
                         )
                 
@@ -381,7 +389,7 @@ class X8000Coordinator(DataUpdateCoordinator):
                     # for reauth: fail just this cycle and let the next poll retry.
                     _LOGGER.warning(
                         "Transient auth error on %s: %s. Retrying next cycle.",
-                        topology_id, err,
+                        self._label(topology_id), err,
                     )
                     raise UpdateFailed(f"Auth temporarily unavailable: {err}")
 
@@ -389,19 +397,33 @@ class X8000Coordinator(DataUpdateCoordinator):
                     # Permanent failure (dead refresh token). api.py already set
                     # auth_broken. Surface a reauth request so HA prompts the user
                     # to re-link the account instead of silently retrying forever.
-                    _LOGGER.error("Authentication broken on %s: %s. Requesting reauth.", topology_id, err)
+                    _LOGGER.error("Authentication broken on %s: %s. Requesting reauth.", self._label(topology_id), err)
                     self.api.auth_broken = True
                     raise ConfigEntryAuthFailed(f"Auth broken: {err}")
 
                 except AuthError as err:
                     # Defensive fallback for any untyped AuthError: treat as broken
                     # (safer to prompt reauth than to loop on a bad token).
-                    _LOGGER.error("Authentication error on %s: %s. Requesting reauth.", topology_id, err)
+                    _LOGGER.error("Authentication error on %s: %s. Requesting reauth.", self._label(topology_id), err)
                     self.api.auth_broken = True
                     raise ConfigEntryAuthFailed(f"Auth Error: {err}")
 
+                except GatewayOfflineError as err:
+                    # Device-side outage (thermostat off the Legrand cloud), not an
+                    # integration fault. Warn once on the transition, then stay
+                    # quiet; no last-known fallback below, so it goes unavailable.
+                    if topology_id not in self.offline_topologies:
+                        self.offline_topologies.add(topology_id)
+                        _LOGGER.warning(
+                            "Thermostat %s: gateway offline on the Legrand cloud (%s). "
+                            "Entities unavailable until it reconnects.",
+                            self._label(topology_id), err,
+                        )
+                    else:
+                        _LOGGER.debug("Thermostat %s still offline", self._label(topology_id))
+
                 except X8000ApiError as err:
-                    _LOGGER.error("API Error on %s: %s", topology_id, err)
+                    _LOGGER.error("API Error on %s: %s", self._label(topology_id), err)
                     # For generic API errors (e.g. 500, timeout), we log but continue
                     # to the next device, as it might be a temporary single-device glitch.
                 
@@ -422,7 +444,7 @@ class X8000Coordinator(DataUpdateCoordinator):
                          self._trigger_rate_limit_abort(plant_id, topology_id, f"Generic Exception: {err_msg}")
                     
                     # Catch-all for truly unexpected crashes to prevent the loop from dying silently
-                    _LOGGER.exception("Unexpected exception updating %s", topology_id)
+                    _LOGGER.exception("Unexpected exception updating %s", self._label(topology_id))
 
                 # PRESERVE LAST-KNOWN STATE: if this device produced no fresh data
                 # this cycle (a per-device X8000ApiError or an unexpected
@@ -431,7 +453,14 @@ class X8000Coordinator(DataUpdateCoordinator):
                 # 'Unavailable' over a transient single-device glitch. The skip and
                 # success paths already populate data[topology_id]; this only fills
                 # the gap left by the log-and-continue error branches.
-                if topology_id not in data and self.data and topology_id in self.data:
+                # Not for an offline gateway: its last reading is stale for an
+                # unknown time, so it must show unavailable (post-boot too).
+                if (
+                    topology_id not in data
+                    and topology_id not in self.offline_topologies
+                    and self.data
+                    and topology_id in self.data
+                ):
                     data[topology_id] = self.data[topology_id]
 
         if not data:
@@ -439,6 +468,17 @@ class X8000Coordinator(DataUpdateCoordinator):
             _LOGGER.debug("Update cycle finished but no data was retrieved.")
             
         return data
+
+    def _label(self, topology_id: str) -> str:
+        """Log label: 'Camera Edo (a57708b2…)' instead of a bare topology id."""
+        name = self.topology_names.get(topology_id)
+        return f"{name} ({topology_id})" if name and name != topology_id else topology_id
+
+    def _mark_gateway_online(self, topology_id: str, source: str) -> None:
+        """Clear the offline flag on fresh data, logging the recovery once."""
+        if topology_id in self.offline_topologies:
+            self.offline_topologies.discard(topology_id)
+            _LOGGER.info("Thermostat %s back online (%s)", self._label(topology_id), source)
 
     def _trigger_rate_limit_abort(self, plant_id: str, topology_id: str, message: str):
         """
@@ -674,6 +714,7 @@ class X8000Coordinator(DataUpdateCoordinator):
                 continue
 
             # Update Data
+            self._mark_gateway_online(topology_id, "webhook")
             self.data[topology_id] = chrono
             updated_count += 1
             

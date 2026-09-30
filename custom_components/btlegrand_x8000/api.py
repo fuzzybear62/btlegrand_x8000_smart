@@ -73,6 +73,13 @@ class X8000ApiError(Exception):
 class RateLimitError(X8000ApiError):
     """Raised when the API returns a 429 error."""
 
+class GatewayOfflineError(X8000ApiError):
+    """The Legrand cloud reports the thermostat gateway offline (404 "Gateway Offline").
+
+    Not logged here: the coordinator knows which thermostat it is and logs only
+    on the online/offline transitions.
+    """
+
 class AuthError(X8000ApiError):
     """Raised when authentication fails or token cannot be refreshed."""
 
@@ -413,6 +420,9 @@ class X8000Api:
                                 )
 
                         # CASE 5: CLIENT ERRORS (4xx)
+                        if status_code == 404 and "gateway offline" in str(content).lower():
+                            self.api_other_fail_count += 1
+                            raise GatewayOfflineError(f"HTTP 404: {content}")
                         _LOGGER.error("HTTP Client Error %s: %s", status_code, content)
                         self.api_other_fail_count += 1
                         raise X8000ApiError(f"HTTP Client Error {status_code}: {content}")

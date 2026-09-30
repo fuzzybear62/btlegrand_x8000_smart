@@ -135,8 +135,11 @@ switch, button.
   `HTTP_TIMEOUT_SUBSCRIPTION` (45s) + `retry_on_timeout=False` — the slow
   webhook-validating POST gets a longer ceiling without multiplying it by
   `max_attempts`; its retries are owned by the C2C backoff (`_schedule_c2c_retry`).
-- Exceptions: `X8000ApiError` (base), `RateLimitError`, `AuthError`,
-  `AuthBrokenError`, `AuthRetryableError`.
+- Exceptions: `X8000ApiError` (base), `RateLimitError`, `GatewayOfflineError`,
+  `AuthError`, `AuthBrokenError`, `AuthRetryableError`. `GatewayOfflineError` =
+  404 whose body says "Gateway Offline" (thermostat off the Legrand cloud); it is
+  raised **without** logging — the coordinator names the device and logs only on
+  transitions. Other 4xx still log `HTTP Client Error` here.
 - Command write: `set_chronothermostat_status(plant_id, topology_id, payload)`
   (used by climate/select). `set_subscribe_c2c_notifications` (used by __init__).
   `get_subscriptions_c2c_notifications` / `delete_subscribe_c2c_notifications`
@@ -171,6 +174,14 @@ Key methods:
   - success/cool-down recovery `:228–246`; inline 429 abort `:225–226`.
   - typed excepts `:255–268`; generic safety-net `:270–279`. The inline 429
     abort is shielded from the generic net by an `except UpdateFailed: raise`.
+  - offline gateways: `offline_topologies` set. `GatewayOfflineError` → WARNING
+    on the first offline poll, DEBUG while it persists, INFO "back online" via
+    `_mark_gateway_online` on the next poll/webhook with data. An offline device
+    is **excluded from the preserve-last-known fallback**, so its entities go
+    unavailable whether it dropped at boot or mid-run; with no data it is also
+    never skipped by smart polling, so recovery is seen on the next cycle.
+  - logs name devices via `_label(topology_id)` → `"<name> (<topology_id>)"`
+    from `topology_names` (filled from `selected_thermostats` in `__init__`).
 - `_trigger_rate_limit_abort:287` — sets `in_cool_down`, fires `{DOMAIN}_event`,
   persistent notification (if `notify_errors`), sets cool-down interval,
   `notify_listeners_only()`, **raises `UpdateFailed`**.

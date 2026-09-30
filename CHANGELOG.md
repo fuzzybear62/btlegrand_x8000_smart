@@ -3,6 +3,25 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [1.5.13] - 2026-09-30
+
+### Fixed
+- **"Gateway Offline" no longer logs two ERRORs every poll.** When the Legrand
+  cloud answers 404 "Gateway Offline" for a thermostat (device off the cloud, not
+  an integration fault), the API layer raises a typed `GatewayOfflineError`
+  without logging. The coordinator logs a single `WARNING` when the device goes
+  offline, stays quiet (`DEBUG`) while it remains offline, and logs an `INFO`
+  when it comes back (via poll or webhook).
+- **Offline mid-run now goes unavailable.** A thermostat whose gateway drops
+  while Home Assistant is running no longer keeps showing its last-known state
+  indefinitely: it is excluded from the last-known fallback, so its entities
+  become unavailable, the same as a device that is offline at startup. Polling
+  continues, so recovery is picked up on the next cycle.
+
+### Changed
+- **Log lines name the thermostat.** Coordinator logs show the device name next
+  to the topology id (e.g. `Camera Edo (a57708b2…)`) instead of the bare id.
+
 ## [1.5.12] - 2026-09-13
 
 ### Fixed
