@@ -155,6 +155,8 @@ def _schedule_c2c_retry(
     When every pending plant was refused with C2C_UNAVAILABLE_STATUS, the C2C
     service is off for the account: one WARNING and straight to slow mode,
     since fast retries cannot fix it and their 4xx feed the Front Door block.
+    Both WARNINGs are transition-only: the first needs attempt < len (a deferral
+    keeps attempt >= len), the second is skipped while ``deferred``.
     """
     if coordinator.c2c_unloading:
         return
@@ -166,7 +168,7 @@ def _schedule_c2c_retry(
             timedelta(seconds=C2C_SLOW_RETRY),
         )
         attempt = len(C2C_RETRY_DELAYS)
-    elif attempt == len(C2C_RETRY_DELAYS):
+    elif attempt == len(C2C_RETRY_DELAYS) and not deferred:
         _LOGGER.warning(
             "C2C subscription still failing for %s plant(s) after %s retries. Push "
             "notifications off (polling still active); retrying every %s until it succeeds.",

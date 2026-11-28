@@ -16,7 +16,13 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, DEFAULT_MAX_TEMP, DEFAULT_MIN_TEMP
+from .const import (
+    DOMAIN,
+    DEFAULT_MAX_TEMP,
+    DEFAULT_MIN_TEMP,
+    FALLBACK_BOOST_SETPOINT,
+    FALLBACK_MANUAL_SETPOINT,
+)
 from .coordinator import X8000Coordinator, program_number
 
 _LOGGER = logging.getLogger(__name__)
@@ -267,7 +273,7 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
         elif hvac_mode in [HVACMode.HEAT, HVACMode.COOL]:
             target_function = "heating" if hvac_mode == HVACMode.HEAT else "cooling"
             target = self.native_target_temperature
-            target_val = target if target is not None else 20.0
+            target_val = target if target is not None else FALLBACK_MANUAL_SETPOINT
             
             payload = {
                 "function": target_function,
@@ -408,7 +414,7 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
 
         target = self.native_target_temperature
         if preset_mode == PRESET_NONE:
-            target_val = target if target else 20.0
+            target_val = target if target else FALLBACK_MANUAL_SETPOINT
             payload = {
                 "function": function,
                 "mode": "manual",
@@ -419,7 +425,7 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
                 "function": function,
                 "mode": "boost",
                 "setPoint": {
-                    "value": target if target else 21.0,
+                    "value": target if target else FALLBACK_BOOST_SETPOINT,
                     "unit": _TEMPERATURE_UNIT
                 }
             }

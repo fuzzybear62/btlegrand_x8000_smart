@@ -16,6 +16,16 @@ SUBSCRIPTION_KEY = ""
 DEFAULT_MIN_TEMP = 7
 DEFAULT_MAX_TEMP = 40
 
+# Setpoints (°C) sent when the user switches mode or preset and no target
+# temperature is known yet (before the first status read).
+# FALLBACK_MANUAL_SETPOINT: empirical, chosen within DEFAULT_MIN_TEMP-DEFAULT_MAX_TEMP
+# because it is a typical comfort setpoint; no Legrand source gives a default.
+# FALLBACK_BOOST_SETPOINT: empirical, same range, one degree above the manual
+# fallback so Boost actually heats. Outside the device range Legrand rejects the
+# setpoint and the command fails (unverified: no Legrand source for the range check).
+FALLBACK_MANUAL_SETPOINT = 20.0
+FALLBACK_BOOST_SETPOINT = 21.0
+
 # Set by the release workflow from the git tag; keep the names stable.
 INTEGRATION_VERSION = "main"
 # Native_ climate temperature API (native_temperature_unit, native_current_temperature,

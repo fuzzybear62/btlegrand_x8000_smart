@@ -42,7 +42,7 @@ Coordinator data shape (flat): `{ topology_id: <chronothermostat dict>, ... }`.
 | `coordinator.py` | 815 | `X8000Coordinator` — adaptive polling, cool-down, webhook merge |
 | `webhook.py` | 99 | `X8000WebhookHandler` — validates push, fans out to coordinators |
 | `config_flow.py` | 960 | 3-step user flow (creds → auth code → select thermostats) + reconfigure menu (external URL / renew credentials) |
-| `climate.py` | 473 | `X8000Climate` — the thermostat entity |
+| `climate.py` | 486 | `X8000Climate` — the thermostat entity |
 | `sensor.py` | 803 | 7 per-device sensors + singleton diagnostics (API count, skips, polling tier, projected calls, token expiry) |
 | `binary_sensor.py` | 88 | `X8000AuthProblemBinarySensor` — auth-health (PROBLEM) |
 | `select.py` | 358 | Program + Boost select entities |

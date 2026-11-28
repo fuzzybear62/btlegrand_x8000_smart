@@ -3,6 +3,17 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [1.5.17] - 2026-11-28
+
+### Fixed
+- The "C2C subscription still failing" WARNING is logged once on the switch to
+  slow retry; Cool Down deferrals at that stage no longer repeat it.
+
+### Changed
+- The climate fallback setpoints (20 °C manual, 21 °C Boost, used only when no
+  target is known) are named constants in `const.py` with their rationale.
+  Values unchanged.
+
 ## [1.5.16] - 2026-11-28
 
 ### Changed
