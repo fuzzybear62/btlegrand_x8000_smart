@@ -3,6 +3,25 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [1.5.16] - 2026-11-28
+
+### Changed
+- **Breaking: Home Assistant 2026.11.0 or newer is now required** (was
+  2024.4.0). The thermostat entity uses the `native_*` climate temperature API
+  added in 2026.11 (`native_temperature_unit`, `native_current_temperature`,
+  `native_target_temperature`). Users on an older Home Assistant must update
+  it before installing this version, or stay on 1.5.15.
+
+### Fixed
+- **No climate deprecation warnings on Home Assistant 2026.11+.** The warning
+  "provides the deprecated _attr_temperature_unit" and the runtime "Detected
+  code that writes/reads" reports are gone. Behaviour and the unit sent to the
+  Legrand API are unchanged.
+- **Quieter log during Cool Down.** While the C2C retry waits for the Cool
+  Down to end, its reschedule line "Scheduled C2C subscription retry in …" is
+  now DEBUG instead of one INFO line per minute. Normal retries still log it
+  at INFO.
+
 ## [1.5.15] - 2026-11-28
 
 ### Fixed

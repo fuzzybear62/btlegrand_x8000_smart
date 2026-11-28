@@ -290,7 +290,8 @@ Key methods:
     "unavailable" and are user-removable via `async_remove_config_entry_device`
     (`__init__.py`), which only permits deleting orphaned thermostats (never a
     still-selected one nor the shared service device).
-  - Requires HA ≥ 2024.4 (reconfigure flow); `MIN_REQUIRED_HA_VERSION` matches.
+  - Reconfigure flow needs HA ≥ 2024.4; the integration minimum is HA 2026.11.0
+    (`MIN_REQUIRED_HA_VERSION`, set by the native climate temperature API in `climate.py`).
 - Every abort reason / form error is a translation key under `config.abort` /
   `config.error` in all 6 `translations/*.json` (no raw text). Cloud failures:
   `api_http_error` ({status}, {message}), `api_network_error` ({error}),

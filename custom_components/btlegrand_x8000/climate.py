@@ -21,6 +21,10 @@ from .coordinator import X8000Coordinator, program_number
 
 _LOGGER = logging.getLogger(__name__)
 
+# Native unit of the entity and unit sent in every Legrand setPoint payload: one
+# name for both, so the value stays the one the API has always received.
+_TEMPERATURE_UNIT = UnitOfTemperature.CELSIUS
+
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -58,7 +62,7 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
         | ClimateEntityFeature.TURN_ON
         | ClimateEntityFeature.PRESET_MODE
     )
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = _TEMPERATURE_UNIT
     _attr_hvac_modes = [HVACMode.AUTO, HVACMode.HEAT, HVACMode.COOL, HVACMode.OFF]
     _attr_min_temp = DEFAULT_MIN_TEMP
     _attr_max_temp = DEFAULT_MAX_TEMP
@@ -90,8 +94,8 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
         self._attr_hvac_mode = HVACMode.OFF
         self._attr_hvac_action = HVACAction.OFF
         self._attr_preset_mode = PRESET_NONE
-        self._attr_current_temperature = None
-        self._attr_target_temperature = None
+        self._attr_native_current_temperature = None
+        self._attr_native_target_temperature = None
         
         # Debug storage
         self._last_command_payload = {}
@@ -171,13 +175,13 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
             thermometer = data.get("thermometer", {}).get("measures", [{}])[0]
             val = thermometer.get("value")
             if val is not None:
-                self._attr_current_temperature = float(val)
+                self._attr_native_current_temperature = float(val)
 
             # 2. Target Temp
             set_point = data.get("setPoint", {})
             val = set_point.get("value")
             if val is not None:
-                self._attr_target_temperature = float(val)
+                self._attr_native_target_temperature = float(val)
             
             # 3. Mode Logic
             mode = data.get("mode", "").lower()
@@ -262,14 +266,15 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
             }
         elif hvac_mode in [HVACMode.HEAT, HVACMode.COOL]:
             target_function = "heating" if hvac_mode == HVACMode.HEAT else "cooling"
-            target_val = self.target_temperature if self.target_temperature is not None else 20.0
+            target = self.native_target_temperature
+            target_val = target if target is not None else 20.0
             
             payload = {
                 "function": target_function,
                 "mode": "manual",
                 "setPoint": {
                     "value": target_val, 
-                    "unit": self.temperature_unit
+                    "unit": _TEMPERATURE_UNIT
                 }
             }
 
@@ -332,7 +337,7 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
             "mode": "manual",
             "setPoint": {
                 "value": temp,
-                "unit": self.temperature_unit
+                "unit": _TEMPERATURE_UNIT
             }
         }
         
@@ -354,7 +359,7 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
             self.coordinator.apply_optimistic(self._topology_id, payload)
 
             # Optimistic State Update
-            self._attr_target_temperature = temp
+            self._attr_native_target_temperature = temp
             
             # Setting temp forces manual mode usually
             if function == "heating":
@@ -366,10 +371,11 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
             # Optimistic HVAC Action Inference
             # If target > current, assume HEATING. If target < current, assume COOLING.
             # This makes the UI feel instantly responsive.
-            if self._attr_current_temperature is not None:
-                if temp > self._attr_current_temperature:
+            current = self.native_current_temperature
+            if current is not None:
+                if temp > current:
                     self._attr_hvac_action = HVACAction.HEATING
-                elif temp < self._attr_current_temperature:
+                elif temp < current:
                     self._attr_hvac_action = HVACAction.COOLING
                 else:
                     self._attr_hvac_action = HVACAction.IDLE
@@ -400,20 +406,21 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
 
         payload = {}
 
+        target = self.native_target_temperature
         if preset_mode == PRESET_NONE:
-            target_val = self.target_temperature if self.target_temperature else 20.0
+            target_val = target if target else 20.0
             payload = {
                 "function": function,
                 "mode": "manual",
-                "setPoint": {"value": target_val, "unit": self.temperature_unit}
+                "setPoint": {"value": target_val, "unit": _TEMPERATURE_UNIT}
             }
         elif preset_mode == "Boost":
             payload = {
                 "function": function,
                 "mode": "boost",
                 "setPoint": {
-                    "value": self.target_temperature if self.target_temperature else 21.0, 
-                    "unit": self.temperature_unit
+                    "value": target if target else 21.0,
+                    "unit": _TEMPERATURE_UNIT
                 }
             }
         else:

@@ -18,7 +18,9 @@ DEFAULT_MAX_TEMP = 40
 
 # Set by the release workflow from the git tag; keep the names stable.
 INTEGRATION_VERSION = "main"
-MIN_REQUIRED_HA_VERSION = "2024.4.0"
+# Native_ climate temperature API (native_temperature_unit, native_current_temperature,
+# native_target_temperature), added in HA 2026.11.
+MIN_REQUIRED_HA_VERSION = "2026.11.0"
 
 # API endpoints (appended to the base URLs above).
 AUTH_REQ_ENDPOINT = "/token"

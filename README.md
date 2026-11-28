@@ -75,7 +75,8 @@ volume stays inside the quota.
 
 ## Requirements
 
-- Home Assistant **2024.4.0** or newer (required by the reconfigure flow).
+- Home Assistant **2026.11.0** or newer (required by the native climate
+  temperature API).
 - A **Legrand developer account** (*Works with Legrand* / Eliot) with a registered
   application, providing:
   - **Client ID**

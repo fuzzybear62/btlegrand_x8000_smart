@@ -138,7 +138,9 @@ def _c2c_unavailable(coordinator, pending) -> bool:
     )
 
 
-def _schedule_c2c_retry(hass, entry, api, coordinator, webhook_url, pending, attempt):
+def _schedule_c2c_retry(
+    hass, entry, api, coordinator, webhook_url, pending, attempt, deferred=False
+):
     """Schedule a delayed retry of the C2C subscription for the failed plants.
 
     Self-reschedules with backoff (C2C_RETRY_DELAYS) until no plant is left;
@@ -148,6 +150,8 @@ def _schedule_c2c_retry(hass, entry, api, coordinator, webhook_url, pending, att
     DEBUG. While the coordinator is in Cool Down (rate-limited) the retry is
     deferred without consuming an attempt, to avoid feeding the ban counter.
     The pending timer is stored on the coordinator so unload can cancel it.
+    ``deferred`` marks a reschedule from that Cool Down path: its "Scheduled"
+    line is DEBUG, since it repeats every delay for the whole Cool Down.
     When every pending plant was refused with C2C_UNAVAILABLE_STATUS, the C2C
     service is off for the account: one WARNING and straight to slow mode,
     since fast retries cannot fix it and their 4xx feed the Front Door block.
@@ -173,6 +177,7 @@ def _schedule_c2c_retry(hass, entry, api, coordinator, webhook_url, pending, att
     slow = attempt >= len(C2C_RETRY_DELAYS)
     delay = C2C_SLOW_RETRY if slow else C2C_RETRY_DELAYS[attempt]
     progress_level = logging.DEBUG if slow else logging.INFO
+    schedule_level = logging.DEBUG if deferred else progress_level
 
     async def _retry(_now=None):
         coordinator.c2c_retry_unsub = None
@@ -186,7 +191,10 @@ def _schedule_c2c_retry(hass, entry, api, coordinator, webhook_url, pending, att
                 "C2C retry deferred: Rate Limit (Cool Down) active for %s plant(s).",
                 len(pending),
             )
-            _schedule_c2c_retry(hass, entry, api, coordinator, webhook_url, pending, attempt)
+            _schedule_c2c_retry(
+                hass, entry, api, coordinator, webhook_url, pending, attempt,
+                deferred=True,
+            )
             return
         _LOGGER.log(
             progress_level,
@@ -210,7 +218,7 @@ def _schedule_c2c_retry(hass, entry, api, coordinator, webhook_url, pending, att
 
     coordinator.c2c_retry_unsub = async_call_later(hass, delay, _retry)
     _LOGGER.log(
-        progress_level,
+        schedule_level,
         "Scheduled C2C subscription retry in %ss for %s plant(s).", delay, len(pending)
     )
 
