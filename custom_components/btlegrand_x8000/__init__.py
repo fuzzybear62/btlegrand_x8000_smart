@@ -1,5 +1,6 @@
 """The Bticino X8000 integration."""
 
+import asyncio
 import logging
 from datetime import timedelta
 
@@ -12,8 +13,21 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.loader import async_get_integration
 
-from .api import X8000Api, failure_signature, mask_plant_id, redact_url
-from .const import C2C_RETRY_DELAYS, C2C_SLOW_RETRY, DOMAIN, WEBHOOK_ID
+from .api import (
+    RateLimitError,
+    X8000Api,
+    failure_signature,
+    mask_plant_id,
+    redact_url,
+)
+from .const import (
+    C2C_RETRY_DELAYS,
+    C2C_SLOW_RETRY,
+    C2C_SUBSCRIBE_SPACING,
+    C2C_UNAVAILABLE_STATUS,
+    DOMAIN,
+    WEBHOOK_ID,
+)
 from .coordinator import X8000Coordinator
 from .webhook import X8000WebhookHandler
 
@@ -58,13 +72,25 @@ async def _async_subscribe_c2c_plants(api, coordinator, plant_ids, webhook_url, 
     Returns the set of plant_ids that still failed (exception or a status that
     is neither 200/201 nor 409-already-active). Logs per plant on transitions
     only: the first failure (or a different one) at WARNING, the same failure
-    again at DEBUG, the success after a failure once at INFO. The last failure
-    per plant is kept on ``coordinator.c2c_failures``. Plants are named by
+    again at DEBUG, the success after a failure once at INFO. A 404 (C2C not
+    available for the account) is logged once per account by
+    _schedule_c2c_retry, so per plant it stays at DEBUG. The last failure per
+    plant is kept on ``coordinator.c2c_failures``. Plants are named by
     ``labels`` (plant_id -> label), never by id at INFO and above.
+
+    POSTs are spaced by C2C_SUBSCRIBE_SPACING. A rate limit (429 or Front Door
+    block) puts the coordinator in Cool Down and stops here: the plants not
+    yet tried stay pending for the retry, which waits for the Cool Down.
     """
     failed = set()
-    for plant_id in plant_ids:
+    ordered = sorted(plant_ids)
+    for index, plant_id in enumerate(ordered):
         label = labels.get(plant_id) or mask_plant_id(plant_id)
+        if index:
+            await asyncio.sleep(C2C_SUBSCRIBE_SPACING)
+            if coordinator.c2c_unloading:
+                failed.update(ordered[index:])
+                return failed
         try:
             response = await api.set_subscribe_c2c_notifications(
                 plant_id, {"EndPointUrl": webhook_url}
@@ -80,18 +106,36 @@ async def _async_subscribe_c2c_plants(api, coordinator, plant_ids, webhook_url, 
                 )
                 continue
             signature = f"HTTP {status}"
+        except RateLimitError as err:
+            # Further POSTs would only extend the block: stop, Cool Down.
+            coordinator.c2c_failures[plant_id] = failure_signature(err)
+            failed.update(ordered[index:])
+            coordinator.enter_cool_down(str(err))
+            return failed
         except Exception as err:  # noqa: BLE001 - never stop setup on a plant
             signature = failure_signature(err)
         failed.add(plant_id)
         repeated = coordinator.c2c_failures.get(plant_id) == signature
         coordinator.c2c_failures[plant_id] = signature
         _LOGGER.log(
-            logging.DEBUG if repeated else logging.WARNING,
+            logging.DEBUG if repeated or signature == _C2C_UNAVAILABLE else logging.WARNING,
             "C2C subscription failed for %s: %s",
             label,
             signature,
         )
     return failed
+
+
+# Failure signature (see api.failure_signature) of a subscription refused
+# because C2C is not available for the account.
+_C2C_UNAVAILABLE = f"HTTP {C2C_UNAVAILABLE_STATUS}"
+
+
+def _c2c_unavailable(coordinator, pending) -> bool:
+    """True when every pending plant last failed with the 'not available' 404."""
+    return bool(pending) and all(
+        coordinator.c2c_failures.get(plant_id) == _C2C_UNAVAILABLE for plant_id in pending
+    )
 
 
 def _schedule_c2c_retry(hass, entry, api, coordinator, webhook_url, pending, attempt):
@@ -104,11 +148,21 @@ def _schedule_c2c_retry(hass, entry, api, coordinator, webhook_url, pending, att
     DEBUG. While the coordinator is in Cool Down (rate-limited) the retry is
     deferred without consuming an attempt, to avoid feeding the ban counter.
     The pending timer is stored on the coordinator so unload can cancel it.
+    When every pending plant was refused with C2C_UNAVAILABLE_STATUS, the C2C
+    service is off for the account: one WARNING and straight to slow mode,
+    since fast retries cannot fix it and their 4xx feed the Front Door block.
     """
     if coordinator.c2c_unloading:
         return
-    slow = attempt >= len(C2C_RETRY_DELAYS)
-    if attempt == len(C2C_RETRY_DELAYS):
+    if attempt < len(C2C_RETRY_DELAYS) and _c2c_unavailable(coordinator, pending):
+        _LOGGER.warning(
+            "C2C notifications not available for this account (%s on subscription). "
+            "Polling only; retrying the subscription every %s.",
+            _C2C_UNAVAILABLE,
+            timedelta(seconds=C2C_SLOW_RETRY),
+        )
+        attempt = len(C2C_RETRY_DELAYS)
+    elif attempt == len(C2C_RETRY_DELAYS):
         _LOGGER.warning(
             "C2C subscription still failing for %s plant(s) after %s retries. Push "
             "notifications off (polling still active); retrying every %s until it succeeds.",
@@ -116,6 +170,7 @@ def _schedule_c2c_retry(hass, entry, api, coordinator, webhook_url, pending, att
             attempt,
             timedelta(seconds=C2C_SLOW_RETRY),
         )
+    slow = attempt >= len(C2C_RETRY_DELAYS)
     delay = C2C_SLOW_RETRY if slow else C2C_RETRY_DELAYS[attempt]
     progress_level = logging.DEBUG if slow else logging.INFO
 
@@ -124,8 +179,10 @@ def _schedule_c2c_retry(hass, entry, api, coordinator, webhook_url, pending, att
         if coordinator.c2c_unloading:
             return
         if getattr(coordinator, "in_cool_down", False):
+            # DEBUG: entering Cool Down already logged a WARNING; this check
+            # repeats every retry delay until the Cool Down ends.
             _LOGGER.log(
-                logging.DEBUG if slow else logging.WARNING,
+                logging.DEBUG,
                 "C2C retry deferred: Rate Limit (Cool Down) active for %s plant(s).",
                 len(pending),
             )
@@ -212,13 +269,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await webhook_handler.async_register_webhook()
 
     # 6. Subscribe to C2C Notifications (Legrand Side)
-    # Check if we are already banned (Cool Down Mode).
-    # If the initial refresh failed with 429, these calls will definitely fail too.
-    # We skip them to avoid increasing the ban counter on the server.
-    if getattr(coordinator, "in_cool_down", False):
-        _LOGGER.warning("Skipping C2C Subscription due to active Rate Limit (Cool Down Mode).")
-    
-    elif "selected_thermostats" in entry.data:
+    if "selected_thermostats" in entry.data:
         plant_ids = set()
         for plant_data in entry.data["selected_thermostats"]:
             p_id = list(plant_data.keys())[0]
@@ -228,6 +279,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # WEBHOOK_ID is now dynamic from const.py (f"{DOMAIN}_webhook")
         webhook_url = f"{base_url}/api/webhook/{WEBHOOK_ID}"
 
+    # Already banned (Cool Down Mode): the initial refresh hit a rate limit,
+    # so the POSTs would fail too and extend the ban. Do not call now; arm the
+    # retry, which defers while the Cool Down lasts and subscribes after it.
+    if "selected_thermostats" in entry.data and getattr(coordinator, "in_cool_down", False):
+        _LOGGER.warning(
+            "C2C subscription deferred: Rate Limit (Cool Down Mode) active."
+        )
+        _schedule_c2c_retry(hass, entry, api, coordinator, webhook_url, plant_ids, 0)
+
+    elif "selected_thermostats" in entry.data:
         _LOGGER.info(
             "Registering C2C subscriptions for %s plants to URL: %s",
             len(plant_ids),
@@ -247,9 +308,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # 7. Forward setup to platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    device_count = len(coordinator.data) if coordinator.data else len(
-        entry.data.get("selected_thermostats", [])
-    )
+    # Configured thermostats, not coordinator.data: the latter is empty when
+    # the first refresh failed, which made the line report 0 devices.
+    device_count = len(entry.data.get("selected_thermostats", []))
     _LOGGER.info(
         "Legrand/Bticino Smarther X8000 integration setup completed. Loaded %d devices.",
         device_count,

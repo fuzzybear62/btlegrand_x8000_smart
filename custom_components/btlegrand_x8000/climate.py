@@ -17,7 +17,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, DEFAULT_MAX_TEMP, DEFAULT_MIN_TEMP
-from .coordinator import X8000Coordinator
+from .coordinator import X8000Coordinator, program_number
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -190,10 +190,15 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
             
             if mode == "automatic":
                 self._attr_hvac_mode = HVACMode.AUTO
-                current_prog_num = data.get("programs", [{}])[0].get("number")
+                current_prog_num = program_number(
+                    (data.get("programs") or [{}])[0].get("number")
+                )
                 if current_prog_num is not None:
                      for prog in self._programs_name:
-                         if prog.get("number") == current_prog_num:
+                         # Legrand sends the number as a string ("2") in the
+                         # status and as an int in the program list: compare
+                         # as int, like select.py.
+                         if program_number(prog.get("number")) == current_prog_num:
                              self._attr_preset_mode = prog.get("name")
                              break
             elif mode == "off" or mode == "protection":

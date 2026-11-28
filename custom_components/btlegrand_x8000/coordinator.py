@@ -22,6 +22,7 @@ from .api import (
     GatewayOfflineError,
     X8000ApiError,
     failure_signature,
+    mask_id,
     _RefreshResult,
 )
 from .const import (
@@ -60,6 +61,18 @@ _LOGGER = logging.getLogger(__name__)
 # Global ID for persistent notifications to avoid stacking multiple alerts.
 # If a new error occurs, the existing notification is updated/overwritten.
 NOTIFICATION_ID = "bticino_rate_limit_alert"
+
+def program_number(value: Any) -> int | None:
+    """Return a Legrand program number as int, or None when it is not one.
+
+    The status reports the active program as a string ("2") while the program
+    list carries ints (2): entities compare programs through this helper.
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
 
 class X8000Coordinator(DataUpdateCoordinator):
     """Class to manage fetching Bticino data."""
@@ -481,9 +494,13 @@ class X8000Coordinator(DataUpdateCoordinator):
         return data
 
     def _label(self, topology_id: str) -> str:
-        """Log label: 'Living (<topology id>)' instead of a bare topology id."""
+        """Log label: the thermostat name, e.g. 'Living'; never the full id.
+
+        A thermostat without a name falls back to a masked id ('…1a2b'), so
+        module ids stay out of INFO-and-above lines.
+        """
         name = self.topology_names.get(topology_id)
-        return f"{name} ({topology_id})" if name and name != topology_id else topology_id
+        return name if name and name != topology_id else mask_id(topology_id)
 
     def _mark_gateway_online(self, topology_id: str, source: str) -> None:
         """Clear the offline and API-failure flags on fresh data, logging each recovery once."""
@@ -503,9 +520,28 @@ class X8000Coordinator(DataUpdateCoordinator):
         
         This method is responsible for 'killing' the update loop efficiently and notifying the user.
         """
+        self.enter_cool_down(message, plant_id, topology_id)
+
+        # RAISE EXCEPTION TO KILL THE LOOP IMMEDIATELY
+        # Raising UpdateFailed tells Home Assistant that the update failed.
+        # This stops the 'for' loop in _async_update_data and marks entities as Unavailable.
+        raise UpdateFailed(f"Rate Limit Abort: {message}")
+
+    def enter_cool_down(
+        self, message: str, plant_id: str | None = None, topology_id: str | None = None
+    ) -> None:
+        """Enter Cool Down after a rate limit (429 or Front Door block).
+
+        Log, fire the event, notify, switch to the Cool Down interval. Shared
+        by the poll loop (which then aborts) and the C2C subscription (which
+        stops its POSTs and lets its retry defer while in_cool_down is set).
+        The new interval applies when the coordinator next schedules a refresh
+        (the update_interval setter does not re-arm a pending timer).
+        """
+        where = self._label(topology_id) if topology_id else "C2C subscription"
         _LOGGER.warning(
-            "Rate Limit detected on %s: %s. Switching to Cool Down interval and aborting.", 
-            topology_id, message
+            "Rate Limit detected on %s: %s. Switching to Cool Down interval.",
+            where, message
         )
         
         # Set explicit state flag
@@ -533,9 +569,9 @@ class X8000Coordinator(DataUpdateCoordinator):
                 self.hass,
                 title="⛔ Bticino/Legrand API Paused",
                 message=(
-                    f"Rate Limit (429) detected.\n"
+                    f"Rate limit detected (HTTP 429 or Front Door block).\n"
                     f"Integration paused for Cool Down period.\n\n"
-                    f"Device: {topology_id}\n"
+                    f"Device: {where}\n"
                     f"Error: {message}"
                 ),
                 notification_id=NOTIFICATION_ID
@@ -549,11 +585,6 @@ class X8000Coordinator(DataUpdateCoordinator):
         # This ensures the API Call Count in the UI reflects the failed attempt immediately,
         # instead of waiting for a successful cycle (which might be hours away).
         self.notify_listeners_only()
-
-        # 4. RAISE EXCEPTION TO KILL THE LOOP IMMEDIATELY
-        # Raising UpdateFailed tells Home Assistant that the update failed.
-        # This stops the 'for' loop in _async_update_data and marks entities as Unavailable.
-        raise UpdateFailed(f"Rate Limit Abort: {message}")
 
     async def async_force_token_refresh(self) -> None:
         """

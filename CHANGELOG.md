@@ -3,6 +3,38 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [1.5.15] - 2026-11-28
+
+### Fixed
+- **A Front Door "Request blocked" is now a rate limit.** An HTTP 403 whose
+  body is the Azure Front Door "Request blocked" page raises
+  `FrontDoorBlockedError` (a `RateLimitError`): no retry at any layer, Cool
+  Down is entered, and the C2C subscription stops for the remaining plants
+  (they are retried by the C2C backoff once Cool Down ends). Other 403s are
+  handled as before.
+- **C2C 404 goes straight to slow retry.** When the subscription answers
+  HTTP 404 (C2C notifications not available for the account), one WARNING
+  says so and the retry switches to `C2C_SLOW_RETRY` (6 h) at once, instead
+  of spending the fast backoff schedule. Polling keeps working.
+- **401 refreshes the token once.** A request that gets 401 refreshes the
+  token at most once and retries once; a second 401 raises `AuthBrokenError`
+  (re-authentication), instead of refreshing on every attempt.
+- **The climate preset matches the program number as int.** Legrand sends the
+  number as a string; the comparison now normalises both sides, like the
+  Program select.
+- **"Loaded N devices" counts the selected thermostats.**
+
+### Changed
+- **Subscription POSTs are spaced.** With several plants, consecutive C2C
+  subscription POSTs wait `C2C_SUBSCRIBE_SPACING` (10 s, empirical) to avoid
+  bursts that trigger the cloud block.
+- **Cool Down at setup defers the C2C subscription** to the background retry
+  instead of skipping it until the next reload.
+- **Fewer ids in logs.** Coordinator log lines name a device by its name (or a
+  masked id when it has none); the DEBUG "API Call #" line shows the path with
+  the plant id masked. Expected subscription 4xx are logged at DEBUG by the
+  API layer and reported once by the C2C transition log.
+
 ## [1.5.14] - 2026-11-28
 
 ### Fixed

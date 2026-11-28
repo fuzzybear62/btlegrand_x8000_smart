@@ -26,6 +26,7 @@ from .const import (
     THERMOSTAT_API_ENDPOINT,
     TOPOLOGY,
     DOMAIN,
+    FRONT_DOOR_BLOCK_MESSAGE,
     PLANT_ID_LOG_SUFFIX_LEN,
 )
 
@@ -89,13 +90,43 @@ def redact_url(url: str) -> str:
     return urlunsplit((parts.scheme, _REDACTED_HOST if parts.netloc else "", parts.path, "", ""))
 
 
+def mask_id(value: str) -> str:
+    """Return a short masked id for log lines, e.g. "…1a2b" (last chars only)."""
+    return f"…{(value or '')[-PLANT_ID_LOG_SUFFIX_LEN:]}"
+
+
 def mask_plant_id(plant_id: str) -> str:
     """Return a short masked plant id for log lines, e.g. "plant …1a2b".
 
     The only fallback for naming a plant whose name is unknown: full plant ids
     are never printed at INFO and above.
     """
-    return f"plant …{(plant_id or '')[-PLANT_ID_LOG_SUFFIX_LEN:]}"
+    return f"plant {mask_id(plant_id)}"
+
+
+def _log_path(url: str) -> str:
+    """Return the request path for DEBUG lines with the plant id masked.
+
+    Module ids are kept (DEBUG only, they help trace one thermostat); the plant
+    id, which identifies the installation, is never printed in full.
+    """
+    path = urlparse(url).path
+    if path.startswith(THERMOSTAT_API_ENDPOINT):
+        path = path[len(THERMOSTAT_API_ENDPOINT):]
+    segments = path.split("/")
+    return "/".join(
+        mask_id(segment) if segment and index and segments[index - 1] == "plants" else segment
+        for index, segment in enumerate(segments)
+    )
+
+
+def is_front_door_block(status: int, message: str) -> bool:
+    """True for the Azure Front Door rate block: HTTP 403 "Request blocked".
+
+    Other 403s (e.g. a subscription key without access) are real client
+    errors and keep their own handling.
+    """
+    return status == 403 and message.strip().lower() == FRONT_DOOR_BLOCK_MESSAGE
 
 
 def failure_signature(err: Exception) -> str:
@@ -166,6 +197,15 @@ class X8000ApiError(Exception):
 
 class RateLimitError(X8000ApiError):
     """Raised when the API returns a 429 error."""
+
+
+class FrontDoorBlockedError(RateLimitError):
+    """The Azure Front Door in front of the API answered 403 "Request blocked".
+
+    Measured 28-11: it follows bursts of calls after 4xx answers and, for a
+    while, blocks every call of the account, GETs included. Handled exactly
+    like a 429: no retry at any layer, the coordinator enters Cool Down.
+    """
 
 class GatewayOfflineError(X8000ApiError):
     """The Legrand cloud reports the thermostat gateway offline (404 "Gateway Offline").
@@ -418,6 +458,7 @@ class X8000Api:
     async def _async_request(
         self, method: str, url: str, payload: dict | None = None,
         *, timeout: float | None = None, retry_on_timeout: bool = True,
+        client_error_level: int = logging.ERROR,
     ) -> dict[str, Any]:
         """
         Wrapper for all API calls.
@@ -428,6 +469,9 @@ class X8000Api:
         retry_on_timeout: when False, a timeout is not retried at this layer and
             raises immediately, so a caller with its own backoff (the C2C
             subscription) doesn't stack a long timeout on top of max_attempts.
+        client_error_level: level of the transition line for a 4xx answer; a
+            caller that logs its own failures (the C2C subscription) passes
+            DEBUG so one failure is not reported twice.
         """
         kind = _call_kind(method, url)
         if self.auth_broken:
@@ -453,6 +497,9 @@ class X8000Api:
             # module. Each attempt still counts one call against the daily quota.
             timeout_max_attempts = 2
             current_delay = API_DELAY_SECONDS
+            # A 401 gets one token refresh and one retry per request; a second
+            # 401 means the fresh token is refused too -> re-auth.
+            refreshed = False
             
             while attempts < max_attempts:
                 attempts += 1
@@ -482,7 +529,7 @@ class X8000Api:
 
                     _LOGGER.debug(
                         "API Call #%s | Attempt %s/%s: %s %s",
-                        self.usage_stats["total"], attempts, max_attempts, method, url
+                        self.usage_stats["total"], attempts, max_attempts, method, _log_path(url)
                     )
 
                     # Snapshot the token this request is being sent with, so that on
@@ -505,8 +552,9 @@ class X8000Api:
 
                         # CASE 2: TOKEN EXPIRED (401)
                         if status_code == 401:
-                            if attempts < max_attempts:
-                                _LOGGER.warning("401 Unauthorized. Acquiring lock to refresh token...")
+                            if not refreshed and attempts < max_attempts:
+                                refreshed = True
+                                _LOGGER.warning("401 Unauthorized on %s. Refreshing the token once...", kind)
                                 
                                 async with self._token_refresh_lock:
                                     # If the live token no longer matches the one we
@@ -531,9 +579,12 @@ class X8000Api:
                                         _LOGGER.info("Token refreshed and SAVED. Retrying request.")
                                 continue
                             else:
-                                _LOGGER.error("401 Loop detected. Stop retrying.")
+                                _LOGGER.error(
+                                    "401 Unauthorized on %s again after a token refresh. "
+                                    "Requesting re-authentication.", kind,
+                                )
                                 self.api_auth_fail_count += 1
-                                raise AuthBrokenError("Unauthorized - Retry limit reached")
+                                raise AuthBrokenError("Unauthorized after token refresh")
                         
                         # CASE 3: RATE LIMIT (429) - FATAL IMMEDIATE STOP
                         if status_code == 429:
@@ -580,8 +631,22 @@ class X8000Api:
                             self.api_other_fail_count += 1
                             raise GatewayOfflineError(f"HTTP 404: {content}", status=status_code)
                         message, ref = _error_detail(content)
+                        # CASE 5a: Front Door rate block (403 "Request blocked") ->
+                        # same as 429: no retry, the caller enters Cool Down.
+                        if is_front_door_block(status_code, message):
+                            self.api_rate_limit_count += 1
+                            self._note_failure(
+                                kind, status_code, logging.ERROR,
+                                "Legrand cloud blocked %s: HTTP 403 %s (ref %s). "
+                                "Treated as a rate limit, no retries.",
+                                kind, message, ref or "-",
+                            )
+                            raise FrontDoorBlockedError(
+                                f"Front Door block (HTTP 403 {message})",
+                                status=status_code, message=message, ref=ref,
+                            )
                         self._note_failure(
-                            kind, status_code, logging.ERROR,
+                            kind, status_code, client_error_level,
                             "HTTP Client Error %s on %s: %s (ref %s)",
                             status_code, kind, message or "-", ref or "-",
                         )
@@ -790,9 +855,12 @@ class X8000Api:
         # Longer ceiling for the slow webhook-validating POST; timeout retries are
         # owned by the C2C backoff (_schedule_c2c_retry), not the HTTP layer, so a
         # 45s wait isn't multiplied by max_attempts and doesn't block setup.
+        # Its caller logs every failure per plant on transitions, so the 4xx
+        # line here stays at DEBUG (rate limits still log at ERROR).
         return await self._async_request(
             "POST", url, payload=data,
             timeout=HTTP_TIMEOUT_SUBSCRIPTION, retry_on_timeout=False,
+            client_error_level=logging.DEBUG,
         )
 
     # Manual cleanup only (see note above get_subscriptions_c2c_notifications).

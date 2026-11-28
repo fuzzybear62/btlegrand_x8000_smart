@@ -104,6 +104,25 @@ C2C_RETRY_DELAYS = [60, 120, 300, 600, 600, 600]
 # nothing; above 24 h push stays off for up to a day after Legrand fixes it.
 # 6 h = at most 4 calls/day per plant.
 C2C_SLOW_RETRY = 6 * 60 * 60  # seconds
+# A subscription POST answered with this status means the C2C service is not
+# available for the account (measured 28-11: 404 "Resource Not Found" for any
+# EndPointUrl, while the polling GETs answer 200). Fast retries cannot fix it
+# and their 4xx answers feed the Front Door block, so it goes straight to
+# C2C_SLOW_RETRY.
+C2C_UNAVAILABLE_STATUS = 404
+# Pause between the subscription POSTs of different plants. Empirical, chosen
+# within 6-30 s: another component of this cloud reports about 10 calls/min
+# accepted once 4xx answers are returned (empirical, not documented by
+# Legrand), i.e. one call per 6 s, so below 6 s a second plant after a 4xx
+# risks the Front Door block; above 30 s a setup with several plants waits
+# too long before push is on. 10 s leaves margin over the 6 s floor.
+C2C_SUBSCRIBE_SPACING = 10  # seconds
+
+# --- Front Door rate block ---
+# Message (lower case) of the Azure Front Door 403 body
+# {"error": {"message": "Request blocked", "id": "<ref>"}}, measured 28-11
+# after a burst of calls that followed 4xx answers. Handled like a 429.
+FRONT_DOOR_BLOCK_MESSAGE = "request blocked"
 
 # --- Log labels ---
 # Characters of a plant id kept in log lines when no name is available: enough
