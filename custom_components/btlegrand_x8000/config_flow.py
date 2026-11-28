@@ -12,7 +12,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.helpers import selector
 
-from .api import X8000Api
+from .api import AuthError, HealthFailure, X8000Api, X8000ApiError, mask_plant_id, redact_url
 from .auth import exchange_code_for_tokens
 from .const import (
     AUTH_URL_ENDPOINT,
@@ -29,6 +29,18 @@ _LOGGER = logging.getLogger(__name__)
 
 # Timeout for API calls during config flow (seconds)
 API_TIMEOUT = 20
+
+def _plant_names(plants_list: list) -> dict[str, str]:
+    """Map plant id -> plant name from a GET /plants list, for log lines.
+
+    Logs name a plant by its name, never by its id at INFO and above.
+    """
+    return {
+        p["id"]: p.get("name") or mask_plant_id(p["id"])
+        for p in plants_list
+        if isinstance(p, dict) and p.get("id")
+    }
+
 
 class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Bticino ConfigFlow."""
@@ -291,11 +303,15 @@ class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 async with asyncio.timeout(API_TIMEOUT):
                     plants_data = await api.get_plants()
             except asyncio.TimeoutError:
-                return self.async_abort(reason="unknown")
+                return self.async_abort(reason="plants_timeout")
+            except AuthError:
+                # Token/credential failure: no HTTP status to show.
+                return self.async_abort(reason="api_auth_failed")
+            except X8000ApiError as err:
+                return self._abort_plants_error(err.status)
 
             if plants_data.get("status_code") != 200:
-                _LOGGER.error("Reconfigure devices: get_plants failed: %s", plants_data)
-                return self.async_abort(reason="unknown")
+                return self._abort_plants_error(plants_data.get("status_code"))
 
             plants_payload = plants_data.get("data", {})
             if isinstance(plants_payload, dict):
@@ -306,6 +322,7 @@ class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 plants_list = []
 
             plant_ids = list({p.get("id") for p in plants_list if p.get("id")})
+            plant_names = _plant_names(plants_list)
             for plant_id in plant_ids:
                 try:
                     async with asyncio.timeout(API_TIMEOUT):
@@ -340,17 +357,19 @@ class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         }
                 except asyncio.TimeoutError:
                     _LOGGER.warning(
-                        "Reconfigure devices: timeout on plant %s", plant_id
+                        "Reconfigure devices: timeout on plant %s",
+                        plant_names.get(plant_id) or mask_plant_id(plant_id),
                     )
                     continue
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.error(
-                        "Reconfigure devices: error on plant %s: %s", plant_id, err
+                        "Reconfigure devices: error on plant %s: %s",
+                        plant_names.get(plant_id) or mask_plant_id(plant_id), err,
                     )
                     continue
 
             if not self._selection_map:
-                return self.async_abort(reason="No compatible thermostats found.")
+                return self.async_abort(reason="no_thermostats")
 
             # Pre-check the currently-selected thermostats, keyed on topology id
             # (so a rename in the Legrand app does not un-check them).
@@ -472,13 +491,12 @@ class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             try:
                 await api.delete_subscribe_c2c_notifications(plant_id, sub_id)
                 _LOGGER.info(
-                    "Reconfigure devices: removed C2C subscription for dropped "
-                    "plant %s", plant_id,
+                    "Reconfigure devices: removed the C2C subscription of a dropped plant"
                 )
+                _LOGGER.debug("Removed C2C subscription of dropped plant %s", plant_id)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning(
-                    "Reconfigure devices: failed to delete C2C subscription %s: %s",
-                    sub_id, err,
+                    "Reconfigure devices: failed to delete a C2C subscription: %s", err,
                 )
 
     async def _async_cleanup_old_subscriptions(
@@ -494,7 +512,7 @@ class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if api is None:
             _LOGGER.warning(
                 "Reconfigure: integration not loaded; old C2C subscription for "
-                "%s left for manual cleanup.", old_url,
+                "%s left for manual cleanup.", redact_url(old_url),
             )
             return
 
@@ -504,7 +522,7 @@ class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         except Exception as err:  # noqa: BLE001 - best-effort, never fatal
             _LOGGER.warning(
                 "Reconfigure: could not list C2C subscriptions (%s); old "
-                "subscription for %s may need manual cleanup.", err, old_webhook_url,
+                "subscription for %s may need manual cleanup.", err, redact_url(old_webhook_url),
             )
             return
 
@@ -512,7 +530,7 @@ class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             _LOGGER.warning(
                 "Reconfigure: listing C2C subscriptions returned %s; old "
                 "subscription for %s may need manual cleanup.",
-                resp.get("status_code"), old_webhook_url,
+                resp.get("status_code"), redact_url(old_webhook_url),
             )
             return
 
@@ -524,7 +542,7 @@ class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             _LOGGER.warning(
                 "Reconfigure: unexpected subscription-list shape (%s); old "
                 "subscription for %s may need manual cleanup.",
-                type(subs).__name__, old_webhook_url,
+                type(subs).__name__, redact_url(old_webhook_url),
             )
             return
 
@@ -543,13 +561,12 @@ class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 deleted += 1
             except Exception as err:  # noqa: BLE001 - best-effort, never fatal
                 _LOGGER.warning(
-                    "Reconfigure: failed to delete old C2C subscription %s: %s",
-                    sub_id, err,
+                    "Reconfigure: failed to delete an old C2C subscription: %s", err,
                 )
 
         _LOGGER.info(
             "Reconfigure: removed %d old C2C subscription(s) for %s",
-            deleted, old_webhook_url,
+            deleted, redact_url(old_webhook_url),
         )
 
     async def async_step_user(
@@ -627,6 +644,31 @@ class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    def _abort_unhealthy(self, health) -> config_entries.ConfigFlowResult:
+        """Abort with the translated reason of a failed endpoint health check."""
+        if health.failure is HealthFailure.HTTP:
+            return self.async_abort(
+                reason="api_http_error",
+                description_placeholders={
+                    "status": str(health.status),
+                    "message": health.detail or "-",
+                },
+            )
+        if health.failure is HealthFailure.NETWORK:
+            return self.async_abort(
+                reason="api_network_error",
+                description_placeholders={"error": health.detail or "-"},
+            )
+        return self.async_abort(reason="api_auth_failed")
+
+    def _abort_plants_error(self, status: int | None) -> config_entries.ConfigFlowResult:
+        """Abort because the plant list could not be read (status as placeholder)."""
+        _LOGGER.error("Could not retrieve the plants from the Legrand cloud (HTTP %s)", status)
+        return self.async_abort(
+            reason="plants_error",
+            description_placeholders={"status": str(status) if status is not None else "-"},
+        )
+
     def get_authorization_url(self, user_input: dict[str, Any]) -> str:
         """Compose the auth url."""
         state = secrets.token_hex(16)
@@ -675,20 +717,28 @@ class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 # Init API
                 self.api = X8000Api(self.hass, self.data)
 
-                if not await self.api.check_api_endpoint_health():
-                    return self.async_abort(reason="Auth Failed! API endpoint unreachable.")
+                # The live entry is not touched on failure: abort with the
+                # real reason (HTTP status / network error class) instead of a
+                # generic "unreachable".
+                health = await self.api.check_api_endpoint_health()
+                if not health.ok:
+                    return self._abort_unhealthy(health)
 
                 # Fetch plants with Timeout & Robust Parsing
                 try:
                     async with asyncio.timeout(API_TIMEOUT):
                         plants_data = await self.api.get_plants()
                 except asyncio.TimeoutError:
-                    return self.async_abort(reason="Timeout retrieving plants.")
-                
+                    return self.async_abort(reason="plants_timeout")
+                except AuthError:
+                    # Token/credential failure: no HTTP status to show.
+                    return self.async_abort(reason="api_auth_failed")
+                except X8000ApiError as err:
+                    return self._abort_plants_error(err.status)
+
                 # Check status code
                 if plants_data.get("status_code") != 200:
-                    _LOGGER.error("Failed to get plants: %s", plants_data)
-                    return self.async_abort(reason="API Error: Could not retrieve plants.")
+                    return self._abort_plants_error(plants_data.get("status_code"))
 
                 # Credentials reconfigure: at this point the new secrets have
                 # been validated end-to-end (health check + token exchange +
@@ -737,6 +787,7 @@ class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
                 # Unique list of IDs
                 plant_ids = list({plant.get("id") for plant in plants_list if plant.get("id")})
+                plant_names = _plant_names(plants_list)
                 
                 self._selection_map = {}
 
@@ -785,14 +836,20 @@ class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             }
                             
                     except asyncio.TimeoutError:
-                        _LOGGER.warning("Timeout fetching topology for plant %s", plant_id)
+                        _LOGGER.warning(
+                            "Timeout fetching topology for plant %s",
+                            plant_names.get(plant_id) or mask_plant_id(plant_id),
+                        )
                         continue
                     except Exception as e:
-                        _LOGGER.error("Error processing plant %s: %s", plant_id, e)
+                        _LOGGER.error(
+                            "Error processing plant %s: %s",
+                            plant_names.get(plant_id) or mask_plant_id(plant_id), e,
+                        )
                         continue
 
                 if not self._selection_map:
-                    return self.async_abort(reason="No compatible thermostats found.")
+                    return self.async_abort(reason="no_thermostats")
 
                 return self.async_show_form(
                     step_id="select_thermostats",
@@ -819,7 +876,7 @@ class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 # Fall through to show form again
             except Exception:
                 _LOGGER.exception("Unexpected error in auth flow")
-                return self.async_abort(reason="unknown_error")
+                return self.async_abort(reason="unknown")
 
         # Re-show form if user_input is None or if ValueError occurred
         # We need to re-generate the auth URL to be safe

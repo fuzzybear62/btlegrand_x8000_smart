@@ -3,13 +3,18 @@
     "abort": {
       "reconfigure_successful": "Reconfiguration completed successfully.",
       "single_instance_allowed": "Already configured. Only a single instance is allowed.",
-      "unknown": "Unexpected error."
+      "unknown": "Unexpected error.",
+      "api_http_error": "The Legrand cloud rejected the request (HTTP {status}: {message}). This is usually a fault on the Legrand side: try again later. The Home Assistant log has the details.",
+      "api_network_error": "The Legrand cloud could not be reached ({error}). Check the network connection and try again.",
+      "api_auth_failed": "The Legrand cloud did not accept the new token. Check the credentials and authorize again.",
+      "plants_timeout": "Timed out while retrieving the plants from the Legrand cloud. Try again later.",
+      "plants_error": "Could not retrieve the plants from the Legrand cloud (HTTP {status}). Try again later.",
+      "no_thermostats": "No compatible thermostats found."
     },
     "error": {
-      "invalid_credentials": "Invalid credentials",
-      "invalid_url": "URL is invalid: {message}",
-      "unable_to_connect_hass_url": "Unable to connect to Home Assistant URL. Please check the External URL under Configuration -> General",
-      "unknown_error": "Unknown error: {message}"
+      "invalid_url": "The URL must start with http:// or https://.",
+      "value_empty": "This field cannot be empty.",
+      "auth_callback_error": "The pasted URL does not contain the authorization code. After authorizing, copy the full URL from the browser address bar."
     },
     "step": {
       "get_authorize_code": {

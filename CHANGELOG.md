@@ -3,6 +3,42 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [1.5.14] - 2026-11-28
+
+### Fixed
+- **The config flow shows the real Legrand cloud error.** The endpoint health
+  check used to swallow every exception and abort with the fixed text "API
+  endpoint unreachable". It now reports why it failed. The flow aborts with a
+  translated message that carries the HTTP status and the cloud's own message
+  (e.g. `HTTP 403: Request blocked`), the network error class, or an
+  authentication failure. As before, a failed check leaves the live entry
+  untouched.
+- **The C2C subscription no longer gives up.** After the backoff schedule
+  (60s → 120s → 300s → 600s×3) is exhausted, the retry continues every 6 h
+  (`C2C_SLOW_RETRY`) until it succeeds or the entry is unloaded. Before, the
+  user had to reload. The switch to slow mode and the final success are each
+  logged once. Each attempt costs one call per failed plant. Cool Down still
+  defers a retry without using up an attempt. A retry already running when
+  the entry unloads no longer schedules a new one.
+
+### Changed
+- **A persistent cloud error is logged on transitions only.** API failures are
+  tracked per call kind (method + endpoint pattern, ids replaced by `{id}`) and
+  status. The first failure logs at `ERROR`/`WARNING` with the Front Door
+  request reference. Identical repeats log at `DEBUG`. Recovery logs once at
+  `INFO`. Per-plant C2C failures and the per-thermostat "API Error" line of
+  the update cycle follow the same rule (no more ERROR every poll).
+- **Logs carry no external domain or plant ids.** The webhook URL is logged
+  with its host masked (`https://***/api/webhook/...`). Plants are named after
+  their thermostats (C2C) or by their plant name (config flow); without a name
+  only the last 4 characters of the id are shown (`plant …1a2b`).
+- **Authentication failures while listing plants** in the config flow now abort
+  with the authentication message instead of an HTTP error without a status.
+- **Every config-flow message is a translation key**, in all 6 languages. This
+  replaces the raw-text abort reasons and adds the error keys that were
+  missing (`value_empty`, `auth_callback_error`). The `invalid_url` error had a
+  `{message}` placeholder that was never filled; it now states the rule.
+
 ## [1.5.13] - 2026-09-30
 
 ### Fixed
@@ -20,7 +56,7 @@ to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - **Log lines name the thermostat.** Coordinator logs show the device name next
-  to the topology id (e.g. `Camera Edo (a57708b2…)`) instead of the bare id.
+  to the topology id (e.g. `Living Room (1a2b3c4d…)`) instead of the bare id.
 
 ## [1.5.12] - 2026-09-13
 

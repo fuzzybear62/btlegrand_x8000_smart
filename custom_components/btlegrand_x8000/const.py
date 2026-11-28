@@ -91,3 +91,23 @@ TIER_FROZEN = "frozen"
 # Below this fraction of the day elapsed the projected-daily-calls figure is
 # too noisy to be meaningful, so the diagnostic sensor reports the raw count.
 PROJECTION_MIN_DAY_FRACTION = 0.04  # ~ first hour of the day
+
+# --- C2C (push) subscription retry ---
+# Backoff schedule (seconds) for retrying a failed C2C subscription in the
+# background: a transient cloud error (e.g. HTTP 500) normally clears within
+# these ~38 minutes, so it self-heals without a manual reload.
+C2C_RETRY_DELAYS = [60, 120, 300, 600, 600, 600]
+# Once the backoff is exhausted, keep retrying at this slow interval until the
+# subscription succeeds or the entry is unloaded. Empirical, chosen within
+# 1-24 h: each attempt costs one call per failed plant against the daily quota
+# (500/day), so below 1 h a persistent Legrand-side fault burns quota for
+# nothing; above 24 h push stays off for up to a day after Legrand fixes it.
+# 6 h = at most 4 calls/day per plant.
+C2C_SLOW_RETRY = 6 * 60 * 60  # seconds
+
+# --- Log labels ---
+# Characters of a plant id kept in log lines when no name is available: enough
+# to tell a few plants of one account apart, too short to identify the
+# installation. Empirical, chosen within 4-6 because fewer collide between
+# plants and more start to look like a real identifier.
+PLANT_ID_LOG_SUFFIX_LEN = 4

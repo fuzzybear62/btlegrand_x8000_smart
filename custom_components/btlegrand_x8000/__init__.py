@@ -1,6 +1,7 @@
 """The Bticino X8000 integration."""
 
 import logging
+from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
@@ -11,8 +12,8 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.loader import async_get_integration
 
-from .api import X8000Api
-from .const import DOMAIN, WEBHOOK_ID
+from .api import X8000Api, failure_signature, mask_plant_id, redact_url
+from .const import C2C_RETRY_DELAYS, C2C_SLOW_RETRY, DOMAIN, WEBHOOK_ID
 from .coordinator import X8000Coordinator
 from .webhook import X8000WebhookHandler
 
@@ -28,77 +29,121 @@ PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
 ]
 
-# Backoff schedule (seconds) for retrying C2C subscription when the Legrand
-# cloud is transiently failing (e.g. HTTP 500). After the list is exhausted we
-# give up (polling stays active; a reload re-arms the attempt).
-C2C_RETRY_DELAYS = [60, 120, 300, 600, 600, 600]
+def _plant_labels(entry: ConfigEntry, plant_ids) -> dict[str, str]:
+    """Map every plant id in ``plant_ids`` to its log label (single source).
+
+    entry.data stores no plant name (only the thermostats under each plant),
+    so a plant is named after its selected thermostats, e.g.
+    "plant with Living, Office"; a plant without any thermostat name falls
+    back to a masked id. Full plant ids are never printed at INFO and above.
+    """
+    names: dict[str, list[str]] = {}
+    for plant_data in entry.data.get("selected_thermostats", []):
+        for plant_id, thermo in plant_data.items():
+            if thermo.get("name"):
+                names.setdefault(plant_id, []).append(thermo["name"])
+    return {
+        plant_id: (
+            f"plant with {', '.join(sorted(names[plant_id]))}"
+            if names.get(plant_id)
+            else mask_plant_id(plant_id)
+        )
+        for plant_id in plant_ids
+    }
 
 
-async def _async_subscribe_c2c_plants(api, plant_ids, webhook_url):
+async def _async_subscribe_c2c_plants(api, coordinator, plant_ids, webhook_url, labels):
     """Attempt the C2C subscription for each plant.
 
     Returns the set of plant_ids that still failed (exception or a status that
-    is neither 200/201 nor 409-already-active).
+    is neither 200/201 nor 409-already-active). Logs per plant on transitions
+    only: the first failure (or a different one) at WARNING, the same failure
+    again at DEBUG, the success after a failure once at INFO. The last failure
+    per plant is kept on ``coordinator.c2c_failures``. Plants are named by
+    ``labels`` (plant_id -> label), never by id at INFO and above.
     """
     failed = set()
     for plant_id in plant_ids:
+        label = labels.get(plant_id) or mask_plant_id(plant_id)
         try:
             response = await api.set_subscribe_c2c_notifications(
                 plant_id, {"EndPointUrl": webhook_url}
             )
             status = response.get("status_code")
-            if status in (200, 201):
-                _LOGGER.info("Successfully subscribed C2C for Plant %s", plant_id)
-            elif status == 409:
+            if status in (200, 201, 409):
+                was_failing = coordinator.c2c_failures.pop(plant_id, None)
                 _LOGGER.info(
-                    "C2C Subscription already active (409) for Plant %s. No action needed.",
-                    plant_id,
+                    "C2C subscription %s for %s%s",
+                    "already active (409)" if status == 409 else "registered",
+                    label,
+                    f" (recovered from {was_failing})" if was_failing else "",
                 )
-            else:
-                _LOGGER.warning("Failed to subscribe C2C for Plant %s: %s", plant_id, response)
-                failed.add(plant_id)
-        except Exception as e:
-            # Log error but don't stop the setup process
-            _LOGGER.error("Error subscribing C2C for Plant %s: %r", plant_id, e)
-            failed.add(plant_id)
+                continue
+            signature = f"HTTP {status}"
+        except Exception as err:  # noqa: BLE001 - never stop setup on a plant
+            signature = failure_signature(err)
+        failed.add(plant_id)
+        repeated = coordinator.c2c_failures.get(plant_id) == signature
+        coordinator.c2c_failures[plant_id] = signature
+        _LOGGER.log(
+            logging.DEBUG if repeated else logging.WARNING,
+            "C2C subscription failed for %s: %s",
+            label,
+            signature,
+        )
     return failed
 
 
 def _schedule_c2c_retry(hass, entry, api, coordinator, webhook_url, pending, attempt):
     """Schedule a delayed retry of the C2C subscription for the failed plants.
 
-    Self-reschedules with backoff until no plant is left or the schedule is
-    exhausted. While the coordinator is in Cool Down (rate-limited) the retry is
+    Self-reschedules with backoff (C2C_RETRY_DELAYS) until no plant is left;
+    once the backoff is exhausted it keeps retrying every C2C_SLOW_RETRY until
+    success or unload, so push comes back by itself after a long Legrand-side
+    fault. The switch to slow mode is logged once; slow-mode attempts log at
+    DEBUG. While the coordinator is in Cool Down (rate-limited) the retry is
     deferred without consuming an attempt, to avoid feeding the ban counter.
     The pending timer is stored on the coordinator so unload can cancel it.
     """
-    if attempt >= len(C2C_RETRY_DELAYS):
-        _LOGGER.error(
-            "Giving up C2C subscription for %s plant(s) after %s retries. Push "
-            "notifications disabled (polling still active); reload the integration to retry.",
+    if coordinator.c2c_unloading:
+        return
+    slow = attempt >= len(C2C_RETRY_DELAYS)
+    if attempt == len(C2C_RETRY_DELAYS):
+        _LOGGER.warning(
+            "C2C subscription still failing for %s plant(s) after %s retries. Push "
+            "notifications off (polling still active); retrying every %s until it succeeds.",
             len(pending),
             attempt,
+            timedelta(seconds=C2C_SLOW_RETRY),
         )
-        return
-
-    delay = C2C_RETRY_DELAYS[attempt]
+    delay = C2C_SLOW_RETRY if slow else C2C_RETRY_DELAYS[attempt]
+    progress_level = logging.DEBUG if slow else logging.INFO
 
     async def _retry(_now=None):
         coordinator.c2c_retry_unsub = None
+        if coordinator.c2c_unloading:
+            return
         if getattr(coordinator, "in_cool_down", False):
-            _LOGGER.warning(
+            _LOGGER.log(
+                logging.DEBUG if slow else logging.WARNING,
                 "C2C retry deferred: Rate Limit (Cool Down) active for %s plant(s).",
                 len(pending),
             )
             _schedule_c2c_retry(hass, entry, api, coordinator, webhook_url, pending, attempt)
             return
-        _LOGGER.info(
-            "Retrying C2C subscription (attempt %s/%s) for %s plant(s)...",
+        _LOGGER.log(
+            progress_level,
+            "Retrying C2C subscription (attempt %s) for %s plant(s)...",
             attempt + 1,
-            len(C2C_RETRY_DELAYS),
             len(pending),
         )
-        still_failed = await _async_subscribe_c2c_plants(api, pending, webhook_url)
+        still_failed = await _async_subscribe_c2c_plants(
+            api, coordinator, pending, webhook_url, _plant_labels(entry, pending)
+        )
+        # The entry may have started unloading while the attempt was in
+        # flight: unload cancels only a pending timer, so do not arm a new one.
+        if coordinator.c2c_unloading:
+            return
         if still_failed:
             _schedule_c2c_retry(
                 hass, entry, api, coordinator, webhook_url, still_failed, attempt + 1
@@ -107,7 +152,8 @@ def _schedule_c2c_retry(hass, entry, api, coordinator, webhook_url, pending, att
             _LOGGER.info("All C2C subscriptions registered successfully after retry.")
 
     coordinator.c2c_retry_unsub = async_call_later(hass, delay, _retry)
-    _LOGGER.info(
+    _LOGGER.log(
+        progress_level,
         "Scheduled C2C subscription retry in %ss for %s plant(s).", delay, len(pending)
     )
 
@@ -153,8 +199,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # 4. Store coordinator
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = coordinator
-    # Holder for a pending C2C-subscription retry timer (see _schedule_c2c_retry).
+    # Holder for a pending C2C-subscription retry timer (see _schedule_c2c_retry)
+    # and the last C2C failure per plant (transition logging).
     coordinator.c2c_retry_unsub = None
+    coordinator.c2c_failures = {}
+    # Set at the start of unload; stops any C2C retry from re-arming.
+    coordinator.c2c_unloading = False
 
     # 5. Register Webhook Handler (Home Assistant Side)
     # This is local, so we can do it even if banned.
@@ -178,10 +228,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # WEBHOOK_ID is now dynamic from const.py (f"{DOMAIN}_webhook")
         webhook_url = f"{base_url}/api/webhook/{WEBHOOK_ID}"
 
-        _LOGGER.info("Registering C2C subscriptions for %s plants to URL: %s", len(plant_ids), webhook_url)
+        _LOGGER.info(
+            "Registering C2C subscriptions for %s plants to URL: %s",
+            len(plant_ids),
+            redact_url(webhook_url),
+        )
 
         # We attempt subscription even if the initial refresh failed.
-        failed = await _async_subscribe_c2c_plants(api, plant_ids, webhook_url)
+        failed = await _async_subscribe_c2c_plants(
+            api, coordinator, plant_ids, webhook_url, _plant_labels(entry, plant_ids)
+        )
         if failed:
             # Transient cloud failure (e.g. HTTP 500): retry in the background
             # with backoff instead of leaving the plant unsubscribed until the
@@ -233,18 +289,33 @@ async def async_remove_config_entry_device(
     return True
 
 
+def _cancel_c2c_retry(coordinator) -> None:
+    """Cancel the pending C2C-subscription retry timer, if any."""
+    unsub = getattr(coordinator, "c2c_retry_unsub", None)
+    if unsub:
+        unsub()
+        coordinator.c2c_retry_unsub = None
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
+    # Flag first: a C2C retry already awaiting the cloud resumes during the
+    # awaits below and must not arm a new timer that nothing would cancel.
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator is not None:
+        coordinator.c2c_unloading = True
+        _cancel_c2c_retry(coordinator)
+
     webhook_handler = X8000WebhookHandler(hass, WEBHOOK_ID)
     await webhook_handler.async_remove_webhook()
 
-    # Cancel any pending C2C-subscription retry timer.
-    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
-    if coordinator is not None and getattr(coordinator, "c2c_retry_unsub", None):
-        coordinator.c2c_retry_unsub()
-        coordinator.c2c_retry_unsub = None
-
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         hass.data[DOMAIN].pop(entry.entry_id)
+    # Belt and braces: cancel again anything armed during the awaits above.
+    if coordinator is not None:
+        _cancel_c2c_retry(coordinator)
+        if not unload_ok:
+            # The entry stays loaded: let future C2C retries run again.
+            coordinator.c2c_unloading = False
 
     return unload_ok

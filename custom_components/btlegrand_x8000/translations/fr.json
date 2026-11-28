@@ -1,10 +1,9 @@
 {
   "config": {
     "error": {
-      "invalid_credentials": "Identifiants invalides",
-      "invalid_url": "L'URL est invalide : {message}",
-      "unable_to_connect_hass_url": "Impossible de se connecter à l'URL de Home Assistant. Veuillez vérifier l'URL Externe dans Configuration -> Général",
-      "unknown_error": "Erreur inconnue : {message}"
+      "invalid_url": "L'URL doit commencer par http:// ou https://.",
+      "value_empty": "Ce champ ne peut pas être vide.",
+      "auth_callback_error": "L'URL collée ne contient pas le code d'autorisation. Après l'autorisation, copiez l'URL complète depuis la barre d'adresse du navigateur."
     },
     "step": {
       "get_authorize_code": {
@@ -39,6 +38,17 @@
         "description": "Veuillez confirmer les informations ci-dessous. Pour la configuration legacy, cochez l'option mode legacy.",
         "title": "Legrand/Bticino Smarther - Configuration"
       }
+    },
+    "abort": {
+      "reconfigure_successful": "Reconfiguration terminée avec succès.",
+      "single_instance_allowed": "Déjà configuré. Une seule instance est autorisée.",
+      "unknown": "Erreur inattendue.",
+      "api_http_error": "Le cloud Legrand a refusé la requête (HTTP {status} : {message}). C'est généralement une panne côté Legrand : réessayez plus tard. Le journal de Home Assistant contient les détails.",
+      "api_network_error": "Impossible de joindre le cloud Legrand ({error}). Vérifiez la connexion réseau et réessayez.",
+      "api_auth_failed": "Le cloud Legrand n'a pas accepté le nouveau jeton. Vérifiez les identifiants et autorisez de nouveau.",
+      "plants_timeout": "Délai dépassé lors de la récupération des installations depuis le cloud Legrand. Réessayez plus tard.",
+      "plants_error": "Impossible de récupérer les installations depuis le cloud Legrand (HTTP {status}). Réessayez plus tard.",
+      "no_thermostats": "Aucun thermostat compatible trouvé."
     }
   },
   "options": {

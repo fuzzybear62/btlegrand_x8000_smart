@@ -3,13 +3,18 @@
     "abort": {
       "reconfigure_successful": "Riconfigurazione completata con successo.",
       "single_instance_allowed": "Già configurato. È consentita una sola istanza.",
-      "unknown": "Errore inatteso."
+      "unknown": "Errore inatteso.",
+      "api_http_error": "Il cloud Legrand ha rifiutato la richiesta (HTTP {status}: {message}). Di solito è un guasto lato Legrand: riprova più tardi. Il log di Home Assistant contiene i dettagli.",
+      "api_network_error": "Impossibile raggiungere il cloud Legrand ({error}). Controlla la connessione di rete e riprova.",
+      "api_auth_failed": "Il cloud Legrand non ha accettato il nuovo token. Controlla le credenziali e autorizza di nuovo.",
+      "plants_timeout": "Tempo scaduto durante la lettura degli impianti dal cloud Legrand. Riprova più tardi.",
+      "plants_error": "Impossibile leggere gli impianti dal cloud Legrand (HTTP {status}). Riprova più tardi.",
+      "no_thermostats": "Nessun termostato compatibile trovato."
     },
     "error": {
-      "invalid_credentials": "Credenziali non valide",
-      "invalid_url": "L'URL non è valido: {message}",
-      "unable_to_connect_hass_url": "Impossibile connettersi all'URL di Home Assistant. Si prega di controllare l'URL esterno sotto Configurazione -> Generale",
-      "unknown_error": "Errore sconosciuto: {message}"
+      "invalid_url": "L'URL deve iniziare con http:// o https://.",
+      "value_empty": "Questo campo non può essere vuoto.",
+      "auth_callback_error": "L'URL incollato non contiene il codice di autorizzazione. Dopo l'autorizzazione copia l'URL completo dalla barra degli indirizzi del browser."
     },
     "services": {
       "set_boost_mode": {

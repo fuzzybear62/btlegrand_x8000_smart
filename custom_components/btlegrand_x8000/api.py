@@ -3,9 +3,11 @@
 import asyncio
 import json
 import logging
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 from datetime import datetime, timedelta
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 import aiohttp
 from homeassistant.core import HomeAssistant
@@ -24,6 +26,7 @@ from .const import (
     THERMOSTAT_API_ENDPOINT,
     TOPOLOGY,
     DOMAIN,
+    PLANT_ID_LOG_SUFFIX_LEN,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -47,6 +50,82 @@ HTTP_TIMEOUT_SUBSCRIPTION = 45
 # on the first request after every expiry.
 TOKEN_REFRESH_MARGIN = 120
 
+# Failure logging is tracked per *call kind*: the method plus the endpoint path
+# with every id replaced by a placeholder, e.g. "POST /plants/{id}/subscription".
+# In the Legrand paths an id always follows one of these segments
+# (/plants/{id}, .../value/{id}, /subscription/{id}). Grouping by kind lets a
+# persistent failure log once instead of once per plant/module and per cycle,
+# and keeps plant/module ids out of WARNING-and-above lines.
+_ID_PARENT_SEGMENTS = ("plants", "value", "subscription")
+_ID_PLACEHOLDER = "{id}"
+
+
+def _call_kind(method: str, url: str) -> str:
+    """Return the id-free call kind of a request, e.g. 'GET /plants/{id}/topology'."""
+    path = urlparse(url).path
+    if path.startswith(THERMOSTAT_API_ENDPOINT):
+        path = path[len(THERMOSTAT_API_ENDPOINT):]
+    segments = []
+    previous = ""
+    for segment in path.split("/"):
+        segments.append(
+            _ID_PLACEHOLDER if segment and previous in _ID_PARENT_SEGMENTS else segment
+        )
+        previous = segment
+    return f"{method} {'/'.join(segments)}"
+
+
+# Stands in for the host of a user's URL in log lines.
+_REDACTED_HOST = "***"
+
+
+def redact_url(url: str) -> str:
+    """Return ``url`` with its host masked, keeping scheme and path.
+
+    The webhook URL carries the user's own domain; logs keep only what helps
+    diagnosis, e.g. "https://***/api/webhook/<webhook id>".
+    """
+    parts = urlsplit(url or "")
+    return urlunsplit((parts.scheme, _REDACTED_HOST if parts.netloc else "", parts.path, "", ""))
+
+
+def mask_plant_id(plant_id: str) -> str:
+    """Return a short masked plant id for log lines, e.g. "plant …1a2b".
+
+    The only fallback for naming a plant whose name is unknown: full plant ids
+    are never printed at INFO and above.
+    """
+    return f"plant …{(plant_id or '')[-PLANT_ID_LOG_SUFFIX_LEN:]}"
+
+
+def failure_signature(err: Exception) -> str:
+    """What a failure is, for transition logging: 'HTTP 403' or the error class."""
+    if isinstance(err, X8000ApiError) and err.status is not None:
+        return f"HTTP {err.status}"
+    cause = getattr(err, "__cause__", None)
+    return type(cause or err).__name__
+
+
+def _error_detail(content: str) -> tuple[str, str]:
+    """Return (message, reference id) from a Legrand cloud error body.
+
+    The Azure Front Door in front of the API rejects with
+    {"error": {"message": "...", "id": "..."}}; the API gateway itself answers
+    with a top-level {"message": "..."}. The reference id is what Legrand
+    support needs to trace a rejected request. Anything else -> the raw body
+    as message and no reference.
+    """
+    try:
+        body = json.loads(content)
+    except (json.JSONDecodeError, TypeError):
+        return (content or "").strip(), ""
+    if not isinstance(body, dict):
+        return (content or "").strip(), ""
+    error = body.get("error")
+    if isinstance(error, dict):
+        return str(error.get("message") or ""), str(error.get("id") or "")
+    return str(body.get("message") or (content or "").strip()), ""
+
 
 def _coerce_datetime(value):
     """Return a tz-aware datetime from a datetime or ISO string, else None.
@@ -68,7 +147,22 @@ SAVE_DELAY = 60  # Seconds to wait before writing to disk (Debounce)
 
 # --- Custom Exceptions Definition ---
 class X8000ApiError(Exception):
-    """Base class for all API errors."""
+    """Base class for all API errors.
+
+    status: HTTP status when the cloud answered, None when it did not
+        (network error / timeout; the original exception is ``__cause__``).
+    message / ref: the cloud's error message and request reference id
+        (see _error_detail), empty when the body carried none.
+    """
+
+    def __init__(
+        self, text: str = "", *, status: int | None = None,
+        message: str = "", ref: str = "",
+    ) -> None:
+        super().__init__(text)
+        self.status = status
+        self.message = message
+        self.ref = ref
 
 class RateLimitError(X8000ApiError):
     """Raised when the API returns a 429 error."""
@@ -97,6 +191,33 @@ class AuthRetryableError(AuthError):
 
     The coordinator maps this to ``UpdateFailed`` and does NOT mark auth broken.
     """
+
+
+class HealthFailure(Enum):
+    """Why the endpoint health check failed (see EndpointHealth)."""
+
+    HTTP = "http"        # the cloud answered with a non-200 status
+    NETWORK = "network"  # no answer: connection error or timeout
+    AUTH = "auth"        # the fresh token could not be used or renewed
+
+
+@dataclass(frozen=True)
+class EndpointHealth:
+    """Outcome of check_api_endpoint_health.
+
+    failure is None when healthy. status is the HTTP status for an HTTP
+    failure; detail is the cloud's error message (HTTP) or the exception class
+    name (NETWORK). The config flow turns this into a translated abort reason.
+    """
+
+    failure: HealthFailure | None = None
+    status: int | None = None
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        """True when the endpoint answered 200."""
+        return self.failure is None
 
 
 class _RefreshResult(Enum):
@@ -161,6 +282,29 @@ class X8000Api:
 
         # Use Home Assistant's shared session
         self._session = async_get_clientsession(hass)
+
+        # Failure last logged per call kind (see _call_kind): the HTTP status or
+        # the network-error class name. Same failure again -> DEBUG; a new one
+        # -> logged at its level; success -> one INFO "recovered" line.
+        self._failing_calls: dict[str, int | str] = {}
+
+    def _note_failure(
+        self, kind: str, failure: int | str, level: int, msg: str, *args: Any
+    ) -> None:
+        """Log a failed call at ``level`` on a transition, at DEBUG while it repeats."""
+        repeated = self._failing_calls.get(kind) == failure
+        self._failing_calls[kind] = failure
+        _LOGGER.log(logging.DEBUG if repeated else level, msg, *args)
+
+    def _note_success(self, kind: str) -> None:
+        """Log once that a previously failing call kind works again."""
+        failure = self._failing_calls.pop(kind, None)
+        if failure is not None:
+            _LOGGER.info("Legrand cloud call %s recovered (was failing with %s)", kind, failure)
+
+    def _retry_level(self, kind: str) -> int:
+        """Level for a per-attempt retry line: quiet while the kind is known failing."""
+        return logging.DEBUG if kind in self._failing_calls else logging.WARNING
 
     @property
     def call_count(self) -> int:
@@ -285,8 +429,9 @@ class X8000Api:
             raises immediately, so a caller with its own backoff (the C2C
             subscription) doesn't stack a long timeout on top of max_attempts.
         """
+        kind = _call_kind(method, url)
         if self.auth_broken:
-            _LOGGER.warning("Authentication previously broken. Skipping request to %s", url)
+            _LOGGER.warning("Authentication previously broken. Skipping request %s", kind)
             self.api_auth_fail_count += 1
             raise AuthBrokenError("Authentication is broken")
 
@@ -352,6 +497,7 @@ class X8000Api:
                         # CASE 1: SUCCESS (200 OK, 201 Created, 409 Conflict)
                         if status_code in (200, 201, 409):
                             self.api_success_count += 1
+                            self._note_success(kind)
                             try:
                                 return {"status_code": status_code, "data": json.loads(content)}
                             except json.JSONDecodeError:
@@ -393,7 +539,9 @@ class X8000Api:
                         if status_code == 429:
                             _LOGGER.error("429 Rate Limit Detected on attempt %s. ABORTING RETRIES.", attempts)
                             self.api_rate_limit_count += 1
-                            raise RateLimitError("Persistent Rate Limit (429) detected")
+                            raise RateLimitError(
+                                "Persistent Rate Limit (429) detected", status=status_code
+                            )
 
                         # CASE 4: SERVER ERROR (5xx) or REQUEST TIMEOUT (408) - RETRIABLE
                         # 5xx retries up to max_attempts; 408 (cloud->module timeout)
@@ -404,28 +552,44 @@ class X8000Api:
                             is_timeout = (status_code == 408)
                             retry_cap = timeout_max_attempts if is_timeout else max_attempts
                             if attempts < retry_cap:
-                                _LOGGER.warning(
-                                    "%s %s detected. Sleeping for %s seconds before retry...",
+                                _LOGGER.log(
+                                    self._retry_level(kind),
+                                    "%s %s on %s. Sleeping for %s seconds before retry...",
                                     "Request Timeout" if is_timeout else "Server Error",
-                                    status_code, current_delay
+                                    status_code, kind, current_delay
                                 )
                                 await asyncio.sleep(current_delay)
                                 current_delay *= 2
                                 continue
                             else:
                                 self.api_other_fail_count += 1
+                                message, ref = _error_detail(content)
+                                self._note_failure(
+                                    kind, status_code, logging.WARNING,
+                                    "Legrand cloud call %s failed: HTTP %s after %s attempts: %s (ref %s)",
+                                    kind, status_code, attempts, message or "-", ref or "-",
+                                )
                                 raise X8000ApiError(
                                     f"Persistent {'Timeout' if is_timeout else 'Server'} Error "
-                                    f"{status_code} after {attempts} attempts"
+                                    f"{status_code} after {attempts} attempts",
+                                    status=status_code, message=message, ref=ref,
                                 )
 
                         # CASE 5: CLIENT ERRORS (4xx)
                         if status_code == 404 and "gateway offline" in str(content).lower():
                             self.api_other_fail_count += 1
-                            raise GatewayOfflineError(f"HTTP 404: {content}")
-                        _LOGGER.error("HTTP Client Error %s: %s", status_code, content)
+                            raise GatewayOfflineError(f"HTTP 404: {content}", status=status_code)
+                        message, ref = _error_detail(content)
+                        self._note_failure(
+                            kind, status_code, logging.ERROR,
+                            "HTTP Client Error %s on %s: %s (ref %s)",
+                            status_code, kind, message or "-", ref or "-",
+                        )
                         self.api_other_fail_count += 1
-                        raise X8000ApiError(f"HTTP Client Error {status_code}: {content}")
+                        raise X8000ApiError(
+                            f"HTTP Client Error {status_code}: {message or '-'}",
+                            status=status_code, message=message, ref=ref,
+                        )
 
                 except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                     # asyncio.TimeoutError is what aiohttp raises on the total/
@@ -439,18 +603,25 @@ class X8000Api:
                     # timeout here, so a long per-call timeout isn't multiplied by
                     # max_attempts (which would block setup for minutes).
                     give_up = attempts >= max_attempts or (is_timeout and not retry_on_timeout)
-                    _LOGGER.warning("Network error during request to %s: %r", url, e)
                     if not give_up:
-                        _LOGGER.debug("Network error. Sleeping %s seconds...", current_delay)
+                        _LOGGER.log(
+                            self._retry_level(kind),
+                            "Network error on %s: %r. Sleeping %s seconds before retry...",
+                            kind, e, current_delay,
+                        )
                         await asyncio.sleep(current_delay)
                         current_delay *= 2
                     else:
                         self.api_other_fail_count += 1
-                        raise X8000ApiError(f"Network error: {e!r}")
+                        self._note_failure(
+                            kind, type(e).__name__, logging.WARNING,
+                            "Legrand cloud call %s failed: network error %r", kind, e,
+                        )
+                        raise X8000ApiError(f"Network error: {e!r}") from e
                 except Exception as e:
                     if isinstance(e, X8000ApiError):
                         raise e
-                    _LOGGER.exception("Unexpected error during request to %s", url)
+                    _LOGGER.exception("Unexpected error during request %s", kind)
                     self.api_other_fail_count += 1
                     raise e
             
@@ -548,13 +719,26 @@ class X8000Api:
 
     # --- Public Methods ---
 
-    async def check_api_endpoint_health(self) -> bool:
+    async def check_api_endpoint_health(self) -> EndpointHealth:
+        """Probe GET /plants and report why it failed, not just that it did.
+
+        Unexpected exceptions are not swallowed: they propagate to the caller
+        (the config flow logs them with a traceback).
+        """
         url = f"{DEFAULT_API_BASE_URL}{THERMOSTAT_API_ENDPOINT}{PLANTS}"
         try:
             response = await self._async_request("GET", url)
-            return response["status_code"] == 200
-        except Exception:
-            return False
+        except AuthError:
+            return EndpointHealth(HealthFailure.AUTH)
+        except X8000ApiError as err:
+            if err.status is not None:
+                return EndpointHealth(HealthFailure.HTTP, err.status, err.message)
+            return EndpointHealth(
+                HealthFailure.NETWORK, detail=type(err.__cause__ or err).__name__
+            )
+        if response["status_code"] != 200:
+            return EndpointHealth(HealthFailure.HTTP, response["status_code"])
+        return EndpointHealth()
 
     async def get_plants(self) -> dict[str, Any]:
         url = f"{DEFAULT_API_BASE_URL}{THERMOSTAT_API_ENDPOINT}{PLANTS}"

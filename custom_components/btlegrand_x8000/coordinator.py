@@ -21,6 +21,7 @@ from .api import (
     AuthRetryableError,
     GatewayOfflineError,
     X8000ApiError,
+    failure_signature,
     _RefreshResult,
 )
 from .const import (
@@ -78,6 +79,9 @@ class X8000Coordinator(DataUpdateCoordinator):
         # Thermostats whose gateway the Legrand cloud reports offline. Log only
         # on transitions; their last-known data is dropped so they go unavailable.
         self.offline_topologies: set[str] = set()
+        # topology_id -> failure signature ('HTTP 500', 'TimeoutError') of a
+        # device whose API calls are failing. Logged on transitions only.
+        self.api_failures: dict[str, str] = {}
 
         # Load tuning configuration from entry.options (falling back to defaults).
 
@@ -423,7 +427,14 @@ class X8000Coordinator(DataUpdateCoordinator):
                         _LOGGER.debug("Thermostat %s still offline", self._label(topology_id))
 
                 except X8000ApiError as err:
-                    _LOGGER.error("API Error on %s: %s", self._label(topology_id), err)
+                    # Error once per new failure, then quiet until it changes or
+                    # recovers (see _mark_gateway_online).
+                    signature = failure_signature(err)
+                    if self.api_failures.get(topology_id) != signature:
+                        self.api_failures[topology_id] = signature
+                        _LOGGER.error("API Error on %s: %s", self._label(topology_id), err)
+                    else:
+                        _LOGGER.debug("API Error on %s still failing: %s", self._label(topology_id), err)
                     # For generic API errors (e.g. 500, timeout), we log but continue
                     # to the next device, as it might be a temporary single-device glitch.
                 
@@ -470,12 +481,18 @@ class X8000Coordinator(DataUpdateCoordinator):
         return data
 
     def _label(self, topology_id: str) -> str:
-        """Log label: 'Camera Edo (a57708b2…)' instead of a bare topology id."""
+        """Log label: 'Living (<topology id>)' instead of a bare topology id."""
         name = self.topology_names.get(topology_id)
         return f"{name} ({topology_id})" if name and name != topology_id else topology_id
 
     def _mark_gateway_online(self, topology_id: str, source: str) -> None:
-        """Clear the offline flag on fresh data, logging the recovery once."""
+        """Clear the offline and API-failure flags on fresh data, logging each recovery once."""
+        failed_with = self.api_failures.pop(topology_id, None)
+        if failed_with:
+            _LOGGER.info(
+                "Thermostat %s API calls recovered (was failing with %s)",
+                self._label(topology_id), failed_with,
+            )
         if topology_id in self.offline_topologies:
             self.offline_topologies.discard(topology_id)
             _LOGGER.info("Thermostat %s back online (%s)", self._label(topology_id), source)

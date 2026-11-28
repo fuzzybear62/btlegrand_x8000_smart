@@ -35,13 +35,13 @@ Coordinator data shape (flat): `{ topology_id: <chronothermostat dict>, ... }`.
 | File | Lines | Role |
 |------|------:|------|
 | `manifest.json` | 12 | domain `btlegrand_x8000`, cloud_polling, `webhook` dependency, `integration_type: hub` |
-| `const.py` | 93 | DOMAIN, endpoints, `CONF_*` option keys, defaults, tuning bounds, derived tier policy |
-| `__init__.py` | 241 | setup/unload, C2C subscription (+ background retry on transient failure), webhook registration |
+| `const.py` | 113 | DOMAIN, endpoints, `CONF_*` option keys, defaults, tuning bounds, derived tier policy |
+| `__init__.py` | 320 | setup/unload, C2C subscription (+ background retry on transient failure), webhook registration |
 | `auth.py` | 230 | OAuth code exchange + token refresh (shared aiohttp session) |
-| `api.py` | 403 | `X8000Api` — HTTP, rate-limit/401 handling, usage Store |
-| `coordinator.py` | 578 | `X8000Coordinator` — adaptive polling, cool-down, webhook merge |
+| `api.py` | 804 | `X8000Api` — HTTP, rate-limit/401 handling, usage Store |
+| `coordinator.py` | 784 | `X8000Coordinator` — adaptive polling, cool-down, webhook merge |
 | `webhook.py` | 99 | `X8000WebhookHandler` — validates push, fans out to coordinators |
-| `config_flow.py` | 598 | 3-step user flow (creds → auth code → select thermostats) + reconfigure menu (external URL / renew credentials) |
+| `config_flow.py` | 960 | 3-step user flow (creds → auth code → select thermostats) + reconfigure menu (external URL / renew credentials) |
 | `climate.py` | 452 | `X8000Climate` — the thermostat entity |
 | `sensor.py` | 803 | 7 per-device sensors + singleton diagnostics (API count, skips, polling tier, projected calls, token expiry) |
 | `binary_sensor.py` | 88 | `X8000AuthProblemBinarySensor` — auth-health (PROBLEM) |
@@ -80,6 +80,10 @@ switch, button.
   (Economy active/passive minutes).
 - `PROJECTION_MIN_DAY_FRACTION` (0.04) — below this the projected-calls sensor
   reports the raw count instead of a noisy extrapolation.
+- C2C retry: `C2C_RETRY_DELAYS` (backoff, s) and `C2C_SLOW_RETRY` (6 h, then
+  forever until success/unload; empirical within 1–24 h, see the comment).
+- `PLANT_ID_LOG_SUFFIX_LEN` (4) — characters of a plant id kept by
+  `api.mask_plant_id` when a log line has no plant name.
 - `CLIENT_ID` / `CLIENT_SECRET` / `SUBSCRIPTION_KEY` are empty strings (supplied
   by the user at config-flow time).
 - `INTEGRATION_VERSION` / `MIN_REQUIRED_HA_VERSION` are kept as release-workflow
@@ -90,20 +94,34 @@ switch, button.
 - `async_setup_entry:` builds api + coordinator; `await
   coordinator.async_config_entry_first_refresh()` guarded so a boot-time rate
   limit does **not** raise `ConfigEntryNotReady` into a retry loop.
-- C2C subscription block `:167–189` — skipped while in cool-down (`:168`); the
-  per-plant attempt lives in `_async_subscribe_c2c_plants:37` (200/201 = ok,
+- C2C subscription block `:216–245` — skipped while in cool-down (`:218`); the
+  per-plant attempt lives in `_async_subscribe_c2c_plants:55` (200/201 = ok,
   HTTP 409 = "already subscribed", anything else/exception = failed), returning
-  the set of plants that still failed.
-- **Background retry** `_schedule_c2c_retry:67` — on any failed plants, a
+  the set of plants that still failed. Logging is transition-only per plant:
+  first failure (or a different one, e.g. `HTTP 403` → `HTTP 404`) at WARNING,
+  the same failure again at DEBUG, success after a failure once at INFO; the
+  last failure per plant lives on `coordinator.c2c_failures` (`:205`). Plants
+  are labelled by `_plant_labels:32` from their selected thermostats' names
+  (entry.data has no plant name), or `plant …<last 4>` (`api.mask_plant_id`, shared with the config flow)
+  when none has a name — never by full plant id at INFO+. The webhook URL
+  is logged through `api.redact_url` (host masked, scheme + path kept).
+- **Background retry** `_schedule_c2c_retry:97` — on any failed plants, a
   self-rescheduling `async_call_later` chain retries **only the failed ones**
-  with backoff `C2C_RETRY_DELAYS = [60,120,300,600,600,600]s` (`:34`), so a
+  with backoff `C2C_RETRY_DELAYS = [60,120,300,600,600,600]s` (`const.py`), so a
   transient cloud error (e.g. HTTP 500) self-heals without a manual reload.
   While `coordinator.in_cool_down` it defers **without** consuming an attempt
-  (`:88`); after the schedule is exhausted it gives up with an error (polling
-  stays active). The pending timer handle is stored on
-  `coordinator.c2c_retry_unsub` (`:109`, `:157`).
-- `async_unload_entry:228` — cancels any pending C2C retry timer (`:235`), then
-  unloads platforms; **does not** unregister the webhook or remove C2C
+  (`:126`). After the schedule is exhausted it switches **once** (one WARNING)
+  to slow mode: a retry every `C2C_SLOW_RETRY` (6 h, `const.py`) until success
+  or unload, so push returns by itself after a long Legrand-side fault (each
+  attempt = one call per failed plant). Slow-mode attempts log at DEBUG; the
+  final success logs once at INFO. The pending timer handle is stored on
+  `coordinator.c2c_retry_unsub` (`:154`, `:204`). `coordinator.c2c_unloading`
+  (`:207`) is set first thing in unload; `_schedule_c2c_retry` and `_retry`
+  check it, so an attempt still in flight when unload starts never re-arms.
+- `async_unload_entry:300` — sets `c2c_unloading`, cancels any pending C2C
+  retry timer (`_cancel_c2c_retry:292`), unloads platforms, then cancels again
+  (anything armed during the awaits); if unloading the platforms fails the
+  entry stays loaded, so `c2c_unloading` is reset to False; **does not** unregister the webhook or remove C2C
   subscriptions (the subscription is intentionally left in place so a reinstall
   reuses it — see §6).
 
@@ -140,6 +158,20 @@ switch, button.
   404 whose body says "Gateway Offline" (thermostat off the Legrand cloud); it is
   raised **without** logging — the coordinator names the device and logs only on
   transitions. Other 4xx still log `HTTP Client Error` here.
+- Failure logging is **transition-only per call kind** (`_call_kind:63`:
+  method + path with ids → `{id}`, e.g. `POST /plants/{id}/subscription`) and
+  failure (HTTP status or network-error class): `_note_failure:291` logs the
+  first/different failure at its level (4xx ERROR, persistent 5xx/408 and
+  network give-up WARNING) with the cloud message and Front Door reference
+  (`_error_detail`), repeats at DEBUG; `_note_success` logs the recovery once
+  at INFO; per-attempt retry lines are DEBUG while the kind is known failing.
+  WARNING+ lines carry the call kind, never the URL (no plant/module ids).
+- `X8000ApiError` carries `status` (None for network errors, original exception
+  as `__cause__`), `message`, `ref`.
+- `check_api_endpoint_health:722` returns an `EndpointHealth` (`failure`:
+  `HealthFailure.HTTP/NETWORK/AUTH` or None, `status`, `detail`) instead of a
+  bool; unexpected exceptions propagate. The config flow maps it to a
+  translated abort (`_abort_unhealthy`).
 - Command write: `set_chronothermostat_status(plant_id, topology_id, payload)`
   (used by climate/select). `set_subscribe_c2c_notifications` (used by __init__).
   `get_subscriptions_c2c_notifications` / `delete_subscribe_c2c_notifications`
@@ -180,6 +212,10 @@ Key methods:
     is **excluded from the preserve-last-known fallback**, so its entities go
     unavailable whether it dropped at boot or mid-run; with no data it is also
     never skipped by smart polling, so recovery is seen on the next cycle.
+  - per-device `X8000ApiError` (5xx, timeout, other 4xx): transition-only via
+    `api_failures` (topology_id → `api.failure_signature`, e.g. `HTTP 500`):
+    ERROR on a new/different failure, DEBUG while the same one repeats, INFO
+    "API calls recovered" in `_mark_gateway_online` on the next fresh data.
   - logs name devices via `_label(topology_id)` → `"<name> (<topology_id>)"`
     from `topology_names` (filled from `selected_thermostats` in `__init__`).
 - `_trigger_rate_limit_abort:287` — sets `in_cool_down`, fires `{DOMAIN}_event`,
@@ -228,6 +264,12 @@ Key methods:
     (`__init__.py`), which only permits deleting orphaned thermostats (never a
     still-selected one nor the shared service device).
   - Requires HA ≥ 2024.4 (reconfigure flow); `MIN_REQUIRED_HA_VERSION` matches.
+- Every abort reason / form error is a translation key under `config.abort` /
+  `config.error` in all 6 `translations/*.json` (no raw text). Cloud failures:
+  `api_http_error` ({status}, {message}), `api_network_error` ({error}),
+  `api_auth_failed`, `plants_timeout`, `plants_error` ({status}),
+  `no_thermostats`; placeholders passed via `async_abort(description_placeholders=…)`.
+  Log lines name plants by their plant name from GET /plants (`_plant_names`).
 - `single_instance_allowed`. Stores `access_token_expires_on` (datetime) in
   `entry.data`. **No `async_get_options_flow`** — intentional; config numbers/
   switches own the tuning options. All install-time `entry.data` (credentials,
