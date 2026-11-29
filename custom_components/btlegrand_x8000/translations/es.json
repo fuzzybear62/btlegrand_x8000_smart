@@ -148,5 +148,52 @@
       },
       "name": "Apagar termostato con periodo de tiempo"
     }
+  },
+  "exceptions": {
+    "notification_cool_down_title": {
+      "message": "⛔ API de Bticino/Legrand en pausa"
+    },
+    "notification_cool_down_message": {
+      "message": "Límite de solicitudes alcanzado (HTTP 429 o bloqueo de Front Door).\nIntegración en pausa durante el periodo de Cool Down.\n\nDispositivo: {device}\nError: {error}"
+    },
+    "notification_source_c2c": {
+      "message": "suscripción C2C"
+    },
+    "notification_gateway_offline_title": {
+      "message": "Termostato {device} sin conexión"
+    },
+    "notification_gateway_offline_message": {
+      "message": "La nube de Legrand indica que la pasarela del termostato {device} está sin conexión. Sus entidades siguen no disponibles hasta que se vuelva a conectar; comprueba la alimentación y el Wi-Fi del termostato. Este aviso desaparece solo cuando vuelve a estar en línea."
+    },
+    "notification_api_error_title": {
+      "message": "Termostato {device}: error de la nube de Legrand"
+    },
+    "notification_api_error_message": {
+      "message": "Las solicitudes para el termostato {device} están fallando ({error}). Se mantiene el último estado conocido y la integración sigue reintentando. Este aviso desaparece solo con la primera actualización correcta."
+    },
+    "notification_budget_frozen_title": {
+      "message": "Presupuesto diario de API agotado"
+    },
+    "notification_budget_frozen_message": {
+      "message": "Solo quedan {remaining} llamadas a la API de Legrand para hoy. Las consultas programadas están en pausa hasta medianoche; los cambios enviados por la nube siguen llegando. Este aviso desaparece solo cuando se reanudan las consultas."
+    },
+    "command_cool_down": {
+      "message": "Comando para {device} no enviado: la integración está en pausa (Cool Down tras un límite de solicitudes de la nube de Legrand). Inténtalo más tarde."
+    },
+    "command_no_data": {
+      "message": "Comando para {device} no enviado: todavía no hay datos de la nube de Legrand. Inténtalo tras la próxima actualización."
+    },
+    "command_failed": {
+      "message": "El comando para {device} ha fallado: {error}"
+    },
+    "unknown_option": {
+      "message": "Comando para {device} no enviado: opción desconocida {option}."
+    }
+  },
+  "issues": {
+    "c2c_unavailable": {
+      "title": "Notificaciones push de Legrand (C2C) no disponibles",
+      "description": "La nube de Legrand rechazó la suscripción push (C2C) para esta cuenta con HTTP 404, por lo que los cambios hechos en la app o en el termostato llegan a Home Assistant solo en la siguiente consulta. La integración sigue funcionando mediante consultas y reintenta la suscripción cada {retry}. Este problema se cierra solo cuando una suscripción tiene éxito. Si persiste, comprueba que el servicio C2C esté activado en tu suscripción de desarrollador de Legrand."
+    }
   }
 }

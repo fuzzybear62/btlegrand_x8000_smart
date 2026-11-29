@@ -142,3 +142,38 @@ FRONT_DOOR_BLOCK_MESSAGE = "request blocked"
 # installation. Empirical, chosen within 4-6 because fewer collide between
 # plants and more start to look like a real identifier.
 PLANT_ID_LOG_SUFFIX_LEN = 4
+
+# --- Problems shown in the Home Assistant UI ---
+# Persistent notifications (in memory, lost on restart: see HA
+# persistent_notification.async_create) for temporary states. One id per event
+# type and per device, so each notification is replaced, never stacked, and
+# dismisses itself when its problem clears. A per-device or per-entry id is the
+# prefix below followed by the topology id or the config entry id.
+# The Cool Down id is unchanged since 1.5.x (global: one Cool Down at a time).
+NOTIFICATION_ID_COOL_DOWN = "bticino_rate_limit_alert"
+NOTIFICATION_ID_GATEWAY_OFFLINE = f"{DOMAIN}_gateway_offline_"
+NOTIFICATION_ID_API_ERROR = f"{DOMAIN}_api_error_"
+NOTIFICATION_ID_BUDGET_FROZEN = f"{DOMAIN}_budget_frozen_"
+# Repair issue (Settings > System > Repairs) for C2C push not available for the
+# account; persistent across restarts. Its id is this key plus the config entry
+# id; the key is also its translation key under "issues".
+ISSUE_C2C_UNAVAILABLE = "c2c_unavailable"
+# Translation category holding the notification texts. Home Assistant documents
+# no category for persistent notifications; "exceptions" ("Translations for
+# error messages", developers.home-assistant.io/docs/internationalization/core)
+# is the closest documented one and is loaded by
+# homeassistant.helpers.translation like any other category. Each notification
+# has a "<key>_title" and a "<key>_message" entry.
+NOTIFICATION_TRANSLATION_CATEGORY = "exceptions"
+NOTIFICATION_COOL_DOWN = "notification_cool_down"
+NOTIFICATION_GATEWAY_OFFLINE = "notification_gateway_offline"
+NOTIFICATION_API_ERROR = "notification_api_error"
+NOTIFICATION_BUDGET_FROZEN = "notification_budget_frozen"
+# Name of the C2C subscription as the source of a Cool Down, in its message.
+NOTIFICATION_SOURCE_C2C = "notification_source_c2c"
+# Translation keys (under "exceptions") of the HomeAssistantError raised by a
+# command, shown by the frontend to the user who acted.
+EXC_COMMAND_COOL_DOWN = "command_cool_down"
+EXC_COMMAND_NO_DATA = "command_no_data"
+EXC_COMMAND_FAILED = "command_failed"
+EXC_UNKNOWN_OPTION = "unknown_option"

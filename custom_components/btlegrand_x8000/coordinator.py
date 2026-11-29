@@ -8,9 +8,13 @@ from time import monotonic  # Added for debounce logic
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 # Import for direct notifications to ensure visibility during boot
 from homeassistant.components import persistent_notification
+from homeassistant.helpers.translation import (
+    async_get_cached_translations,
+    async_get_translations,
+)
 from homeassistant.util import dt as dt_util  # Added for diagnostic timestamps
 
 from .api import (
@@ -54,13 +58,20 @@ from .const import (
     TIER_SURVIVAL,
     TIER_FROZEN,
     PROJECTION_MIN_DAY_FRACTION,
+    # Problems shown in the UI (persistent notifications)
+    NOTIFICATION_ID_COOL_DOWN,
+    NOTIFICATION_ID_GATEWAY_OFFLINE,
+    NOTIFICATION_ID_API_ERROR,
+    NOTIFICATION_ID_BUDGET_FROZEN,
+    NOTIFICATION_TRANSLATION_CATEGORY,
+    NOTIFICATION_COOL_DOWN,
+    NOTIFICATION_GATEWAY_OFFLINE,
+    NOTIFICATION_API_ERROR,
+    NOTIFICATION_BUDGET_FROZEN,
+    NOTIFICATION_SOURCE_C2C,
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-# Global ID for persistent notifications to avoid stacking multiple alerts.
-# If a new error occurs, the existing notification is updated/overwritten.
-NOTIFICATION_ID = "bticino_rate_limit_alert"
 
 def program_number(value: Any) -> int | None:
     """Return a Legrand program number as int, or None when it is not one.
@@ -216,6 +227,8 @@ class X8000Coordinator(DataUpdateCoordinator):
         # Default: use the user-configured base interval (Normal / smart off).
         current_interval_active = self.normal_interval
         current_interval_passive = self.normal_interval * self.passive_multiplier
+        # Tier of the previous cycle, to notify only on entering / leaving frozen.
+        was_frozen = self.current_tier == TIER_FROZEN
         self.current_tier = TIER_OFF if not self.smart_polling_enabled else TIER_NORMAL
         frozen = False
 
@@ -283,6 +296,15 @@ class X8000Coordinator(DataUpdateCoordinator):
                         current_interval_active.total_seconds() / 60,
                         current_interval_passive.total_seconds() / 60,
                     )
+
+        # Budget-exhausted notification on the transitions only.
+        if frozen and not was_frozen:
+            self._notify(
+                self._budget_frozen_id, NOTIFICATION_BUDGET_FROZEN,
+                remaining=str(remaining),
+            )
+        elif was_frozen and not frozen:
+            self._dismiss(self._budget_frozen_id)
 
         # Publish the enforced intervals for the diagnostic sensors.
         self.current_interval_active = current_interval_active
@@ -368,7 +390,7 @@ class X8000Coordinator(DataUpdateCoordinator):
                             self.update_interval = self.normal_interval
                             
                             # Dismiss the global persistent notification automatically if we recovered
-                            persistent_notification.dismiss(self.hass, notification_id=NOTIFICATION_ID)
+                            self._dismiss(NOTIFICATION_ID_COOL_DOWN)
 
                         chrono_list = response.get("data", {}).get("chronothermostats", [])
                         if chrono_list:
@@ -436,6 +458,11 @@ class X8000Coordinator(DataUpdateCoordinator):
                             "Entities unavailable until it reconnects.",
                             self._label(topology_id), err,
                         )
+                        self._notify(
+                            NOTIFICATION_ID_GATEWAY_OFFLINE + topology_id,
+                            NOTIFICATION_GATEWAY_OFFLINE,
+                            device=self._label(topology_id),
+                        )
                     else:
                         _LOGGER.debug("Thermostat %s still offline", self._label(topology_id))
 
@@ -446,6 +473,12 @@ class X8000Coordinator(DataUpdateCoordinator):
                     if self.api_failures.get(topology_id) != signature:
                         self.api_failures[topology_id] = signature
                         _LOGGER.error("API Error on %s: %s", self._label(topology_id), err)
+                        self._notify(
+                            NOTIFICATION_ID_API_ERROR + topology_id,
+                            NOTIFICATION_API_ERROR,
+                            device=self._label(topology_id),
+                            error=signature,
+                        )
                     else:
                         _LOGGER.debug("API Error on %s still failing: %s", self._label(topology_id), err)
                     # For generic API errors (e.g. 500, timeout), we log but continue
@@ -493,6 +526,29 @@ class X8000Coordinator(DataUpdateCoordinator):
             
         return data
 
+    def command_error(
+        self,
+        key: str,
+        topology_id: str,
+        error: Exception | None = None,
+        **placeholders: str,
+    ) -> HomeAssistantError:
+        """Build the error a command raises so the UI shows it to the user who acted.
+
+        ``key`` is a translation key under "exceptions" (EXC_* in const.py);
+        the frontend receives translation_domain/key/placeholders with the
+        error (websocket_api connection.async_handle_exception). {device} is
+        the thermostat's label (_label), {error} the cause when given. The
+        caller keeps its own log line.
+        """
+        if error is not None:
+            placeholders["error"] = str(error)
+        return HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key=key,
+            translation_placeholders={"device": self._label(topology_id), **placeholders},
+        )
+
     def _label(self, topology_id: str) -> str:
         """Log label: the thermostat name, e.g. 'Living'; never the full id.
 
@@ -503,16 +559,94 @@ class X8000Coordinator(DataUpdateCoordinator):
         return name if name and name != topology_id else mask_id(topology_id)
 
     def _mark_gateway_online(self, topology_id: str, source: str) -> None:
-        """Clear the offline and API-failure flags on fresh data, logging each recovery once."""
+        """Clear the offline and API-failure flags on fresh data, logging each recovery once.
+
+        Also dismisses the matching notifications (gateway offline, API error)
+        on the same transitions.
+        """
         failed_with = self.api_failures.pop(topology_id, None)
         if failed_with:
             _LOGGER.info(
                 "Thermostat %s API calls recovered (was failing with %s)",
                 self._label(topology_id), failed_with,
             )
+            self._dismiss(NOTIFICATION_ID_API_ERROR + topology_id)
         if topology_id in self.offline_topologies:
             self.offline_topologies.discard(topology_id)
             _LOGGER.info("Thermostat %s back online (%s)", self._label(topology_id), source)
+            self._dismiss(NOTIFICATION_ID_GATEWAY_OFFLINE + topology_id)
+
+    # ------------------------------------------------------------------
+    # Persistent notifications (problems shown in the UI)
+    # ------------------------------------------------------------------
+
+    @property
+    def _budget_frozen_id(self) -> str:
+        """Notification id of the budget-exhausted state: one per config entry."""
+        return NOTIFICATION_ID_BUDGET_FROZEN + self.entry.entry_id
+
+    async def async_load_texts(self) -> None:
+        """Load the notification texts in the configured language into HA's cache.
+
+        Awaited once at setup so _text can read the cache synchronously from
+        the poll loop and from callbacks. HA seeds every language from English,
+        so a missing translation falls back to the English text.
+        """
+        await async_get_translations(
+            self.hass, self.hass.config.language,
+            NOTIFICATION_TRANSLATION_CATEGORY, {DOMAIN},
+        )
+
+    def _text(self, key: str, **placeholders: str) -> str:
+        """Return the translated text ``key`` with its placeholders filled.
+
+        Mirrors homeassistant.helpers.translation.async_get_exception_message:
+        the key itself is returned when the text is not cached, and a format
+        error leaves the text unfilled rather than raising.
+        """
+        texts = async_get_cached_translations(
+            self.hass, self.hass.config.language,
+            NOTIFICATION_TRANSLATION_CATEGORY, DOMAIN,
+        )
+        text = texts.get(
+            f"component.{DOMAIN}.{NOTIFICATION_TRANSLATION_CATEGORY}.{key}.message", key
+        )
+        try:
+            return text.format(**placeholders)
+        except (KeyError, IndexError, ValueError):
+            _LOGGER.debug("Translation %s has unexpected placeholders", key)
+            return text
+
+    def _notify(self, notification_id: str, key: str, **placeholders: str) -> None:
+        """Create (or replace) a persistent notification, if notify_errors is on.
+
+        ``key`` names the "<key>_title" / "<key>_message" texts of the catalogue.
+        Callers invoke it on transitions only, never every cycle.
+        """
+        if not self.notify_errors:
+            return
+        persistent_notification.async_create(
+            self.hass,
+            self._text(f"{key}_message", **placeholders),
+            title=self._text(f"{key}_title", **placeholders),
+            notification_id=notification_id,
+        )
+
+    def _dismiss(self, notification_id: str) -> None:
+        """Dismiss a persistent notification; never gated, a no-op if absent."""
+        persistent_notification.async_dismiss(self.hass, notification_id)
+
+    def dismiss_notifications(self) -> None:
+        """Dismiss every notification of this entry (called at unload).
+
+        The transition state (offline set, failures, tier) restarts empty after
+        a reload, so a notification left behind would never be dismissed.
+        """
+        topology_ids = [t for ids in self.plant_map.values() for t in ids]
+        for topology_id in topology_ids:
+            self._dismiss(NOTIFICATION_ID_GATEWAY_OFFLINE + topology_id)
+            self._dismiss(NOTIFICATION_ID_API_ERROR + topology_id)
+        self._dismiss(self._budget_frozen_id)
 
     def _trigger_rate_limit_abort(self, plant_id: str, topology_id: str, message: str):
         """
@@ -561,21 +695,17 @@ class X8000Coordinator(DataUpdateCoordinator):
         )
 
         # 2. Create Persistent Notification (Directly visible in Dashboard)
-        # Only show if enabled in configuration
-        if self.notify_errors:
-            # We use a GLOBAL ID (NOTIFICATION_ID) so we don't spam the user with multiple alerts.
-            # This ensures the user sees the alert even if automations haven't loaded yet during boot.
-            persistent_notification.async_create(
-                self.hass,
-                title="⛔ Bticino/Legrand API Paused",
-                message=(
-                    f"Rate limit detected (HTTP 429 or Front Door block).\n"
-                    f"Integration paused for Cool Down period.\n\n"
-                    f"Device: {where}\n"
-                    f"Error: {message}"
-                ),
-                notification_id=NOTIFICATION_ID
-            )
+        # Only shown if enabled in configuration (gate inside _notify). A GLOBAL
+        # id (NOTIFICATION_ID_COOL_DOWN) so repeated bans replace one alert;
+        # the user sees it even if automations have not loaded yet during boot.
+        self._notify(
+            NOTIFICATION_ID_COOL_DOWN, NOTIFICATION_COOL_DOWN,
+            device=(
+                self._label(topology_id) if topology_id
+                else self._text(NOTIFICATION_SOURCE_C2C)
+            ),
+            error=message,
+        )
 
         # 3. Set Cooldown Interval (Dynamic)
         # The next update will not happen for X minutes, letting the ban expire.

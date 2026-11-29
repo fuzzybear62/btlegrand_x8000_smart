@@ -35,17 +35,17 @@ Coordinator data shape (flat): `{ topology_id: <chronothermostat dict>, ... }`.
 | File | Lines | Role |
 |------|------:|------|
 | `manifest.json` | 12 | domain `btlegrand_x8000`, cloud_polling, `webhook` dependency, `integration_type: hub` |
-| `const.py` | 132 | DOMAIN, endpoints, `CONF_*` option keys, defaults, tuning bounds, derived tier policy |
-| `__init__.py` | 381 | setup/unload, C2C subscription (+ background retry on transient failure), webhook registration |
+| `const.py` | 179 | DOMAIN, endpoints, `CONF_*` option keys, defaults, tuning bounds, derived tier policy |
+| `__init__.py` | 445 | setup/unload, C2C subscription (+ background retry on transient failure, repair issue while unavailable), webhook registration |
 | `auth.py` | 230 | OAuth code exchange + token refresh (shared aiohttp session) |
 | `api.py` | 872 | `X8000Api` — HTTP, rate-limit/401 handling, usage Store |
-| `coordinator.py` | 815 | `X8000Coordinator` — adaptive polling, cool-down, webhook merge |
+| `coordinator.py` | 945 | `X8000Coordinator` — adaptive polling, cool-down, webhook merge, UI notifications, command errors |
 | `webhook.py` | 99 | `X8000WebhookHandler` — validates push, fans out to coordinators |
 | `config_flow.py` | 960 | 3-step user flow (creds → auth code → select thermostats) + reconfigure menu (external URL / renew credentials) |
-| `climate.py` | 486 | `X8000Climate` — the thermostat entity |
+| `climate.py` | 498 | `X8000Climate` — the thermostat entity |
 | `sensor.py` | 803 | 7 per-device sensors + singleton diagnostics (API count, skips, polling tier, projected calls, token expiry) |
 | `binary_sensor.py` | 88 | `X8000AuthProblemBinarySensor` — auth-health (PROBLEM) |
-| `select.py` | 358 | Program + Boost select entities |
+| `select.py` | 383 | Program + Boost select entities |
 | `number.py` | 338 | 5 CONFIG numbers (interval, cool-down, debounce, quota, passive multiplier) |
 | `switch.py` | 215 | 2 CONFIG switches (notify errors, smart polling) |
 | `button.py` | 81 | Force-token-refresh button |
@@ -225,7 +225,7 @@ Key methods:
   - per-device skip logic (frozen short-circuit, then active vs passive by
     `mode`), copies old data on skip.
   - success/cool-down recovery `:228–246`; inline 429 abort `:225–226`.
-  - typed excepts `:255–268`; generic safety-net `:270–279`. The inline 429
+  - typed excepts `:450–494`; generic safety-net `:495`. The inline 429
     abort is shielded from the generic net by an `except UpdateFailed: raise`.
   - offline gateways: `offline_topologies` set. `GatewayOfflineError` → WARNING
     on the first offline poll, DEBUG while it persists, INFO "back online" via
@@ -240,19 +240,39 @@ Key methods:
   - logs name devices via `_label(topology_id)` → the name from
     `topology_names` (filled from `selected_thermostats` in `__init__`), or
     `api.mask_id(topology_id)` when there is none — never the full id.
-- `enter_cool_down:530` — sets `in_cool_down`, fires `{DOMAIN}_event` (raw ids:
-  automation contract), persistent notification (if `notify_errors`), sets
+- `enter_cool_down:664` — sets `in_cool_down`, fires `{DOMAIN}_event` (raw ids:
+  automation contract), persistent notification via `_notify` (translated), sets
   cool-down interval (applies from the next scheduled refresh),
   `notify_listeners_only()`; does not raise. Also called by the C2C subscription
   on a `RateLimitError`.
-- `_trigger_rate_limit_abort:517` — `enter_cool_down` + **raises `UpdateFailed`**.
+- `_trigger_rate_limit_abort:651` — `enter_cool_down` + **raises `UpdateFailed`**.
 - `program_number(value):65` (module function) — program number as int or None;
   used by the climate preset match.
-- `async_force_token_refresh:589` (button target).
+- `async_force_token_refresh:719` (button target).
 - `notify_listeners_only` → `async_update_listeners()`.
+- **Problems shown in the UI** (ids and translation keys in `const.py`, texts in
+  `translations/*.json` → `exceptions`, loaded once at setup by
+  `async_load_texts` and read sync by `_text`; HA has no translation category
+  for persistent notifications, `exceptions` is the closest documented one):
+  - `_notify(id, key, **placeholders)` — persistent notification, gated by
+    `notify_errors`, created on transitions only; `_dismiss(id)` is not gated;
+    `dismiss_notifications()` clears the per-device and budget notices at
+    unload (their transition state resets on reload).
+  - Cool Down → one notice (`NOTIFICATION_ID_COOL_DOWN`), dismissed on recovery.
+  - Gateway offline → one notice per topology, dismissed in `_mark_gateway_online`.
+  - Persistent API error → one notice per topology on a new failure signature,
+    dismissed on the device's first fresh data.
+  - Budget frozen → one notice per entry on entering `TIER_FROZEN`, dismissed
+    when the tier leaves it. Survival/economy stay log-only.
+  - `command_error(key, topology_id, error=None, **placeholders)` → a
+    translated `HomeAssistantError` raised by climate/select when a command is
+    refused (Cool Down, no data, unknown option) or fails; the log line stays.
+  - C2C unavailable (subscription 404 → slow retry) is a **repair issue**
+    (`__init__._set_c2c_issue`, WARNING, persistent, tied to the config entry),
+    not gated by `notify_errors`, deleted when a subscription succeeds.
 - `apply_optimistic(topology_id, patch)` → merges a command payload into
   `data[topology_id]` so the post-command re-parse reads the new state.
-- `update_from_webhook:666` — debounce via monotonic (`:678`), hybrid plant_map
+- `update_from_webhook:796` — debounce via monotonic (`:808`), hybrid plant_map
   lookup, `_extract_chronothermostats`, `_get_topology_id`.
 
 ## 8. webhook.py (`webhook.py`)

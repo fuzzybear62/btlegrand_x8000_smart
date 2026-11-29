@@ -148,5 +148,52 @@
       },
       "name": "Desligar termóstato com período de tempo"
     }
+  },
+  "exceptions": {
+    "notification_cool_down_title": {
+      "message": "⛔ API Bticino/Legrand em pausa"
+    },
+    "notification_cool_down_message": {
+      "message": "Limite de pedidos atingido (HTTP 429 ou bloqueio Front Door).\nIntegração em pausa durante o período de Cool Down.\n\nDispositivo: {device}\nErro: {error}"
+    },
+    "notification_source_c2c": {
+      "message": "subscrição C2C"
+    },
+    "notification_gateway_offline_title": {
+      "message": "Termóstato {device} offline"
+    },
+    "notification_gateway_offline_message": {
+      "message": "A cloud Legrand indica o gateway do termóstato {device} como offline. As suas entidades ficam indisponíveis até voltar a ligar-se; verifique a alimentação e o Wi-Fi do termóstato. Este aviso desaparece sozinho quando voltar a ficar online."
+    },
+    "notification_api_error_title": {
+      "message": "Termóstato {device}: erro da cloud Legrand"
+    },
+    "notification_api_error_message": {
+      "message": "Os pedidos para o termóstato {device} estão a falhar ({error}). O último estado conhecido é mantido e a integração continua a tentar. Este aviso desaparece sozinho na primeira atualização bem-sucedida."
+    },
+    "notification_budget_frozen_title": {
+      "message": "Orçamento diário da API esgotado"
+    },
+    "notification_budget_frozen_message": {
+      "message": "Restam apenas {remaining} chamadas à API Legrand para hoje. As consultas agendadas estão em pausa até à meia-noite; as alterações enviadas pela cloud continuam a chegar. Este aviso desaparece sozinho quando as consultas forem retomadas."
+    },
+    "command_cool_down": {
+      "message": "Comando para {device} não enviado: a integração está em pausa (Cool Down após um limite de pedidos da cloud Legrand). Tente mais tarde."
+    },
+    "command_no_data": {
+      "message": "Comando para {device} não enviado: ainda não há dados da cloud Legrand. Tente após a próxima atualização."
+    },
+    "command_failed": {
+      "message": "O comando para {device} falhou: {error}"
+    },
+    "unknown_option": {
+      "message": "Comando para {device} não enviado: opção desconhecida {option}."
+    }
+  },
+  "issues": {
+    "c2c_unavailable": {
+      "title": "Notificações push Legrand (C2C) indisponíveis",
+      "description": "A cloud Legrand recusou a subscrição push (C2C) para esta conta com HTTP 404, por isso as alterações feitas na app ou no termóstato só chegam ao Home Assistant na consulta seguinte. A integração continua a funcionar por consulta e repete a subscrição a cada {retry}. Este problema fecha-se sozinho quando uma subscrição for bem-sucedida. Se persistir, verifique se o serviço C2C está ativo na sua subscrição de programador Legrand."
+    }
   }
 }

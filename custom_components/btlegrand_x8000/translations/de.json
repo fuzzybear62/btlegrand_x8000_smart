@@ -148,5 +148,52 @@
       },
       "name": "Thermostat mit Zeitraum ausschalten"
     }
+  },
+  "exceptions": {
+    "notification_cool_down_title": {
+      "message": "⛔ Bticino/Legrand-API pausiert"
+    },
+    "notification_cool_down_message": {
+      "message": "Anfragelimit erreicht (HTTP 429 oder Front-Door-Sperre).\nIntegration für die Cool-Down-Zeit pausiert.\n\nGerät: {device}\nFehler: {error}"
+    },
+    "notification_source_c2c": {
+      "message": "C2C-Abonnement"
+    },
+    "notification_gateway_offline_title": {
+      "message": "Thermostat {device} offline"
+    },
+    "notification_gateway_offline_message": {
+      "message": "Die Legrand-Cloud meldet das Gateway des Thermostats {device} als offline. Seine Entitäten bleiben nicht verfügbar, bis es wieder verbunden ist; prüfe Stromversorgung und WLAN des Thermostats. Dieser Hinweis verschwindet von selbst, sobald es wieder online ist."
+    },
+    "notification_api_error_title": {
+      "message": "Thermostat {device}: Fehler der Legrand-Cloud"
+    },
+    "notification_api_error_message": {
+      "message": "Anfragen für das Thermostat {device} schlagen fehl ({error}). Der letzte bekannte Zustand bleibt erhalten und die Integration versucht es weiter. Dieser Hinweis verschwindet von selbst bei der ersten erfolgreichen Aktualisierung."
+    },
+    "notification_budget_frozen_title": {
+      "message": "Tägliches API-Budget erschöpft"
+    },
+    "notification_budget_frozen_message": {
+      "message": "Für heute bleiben nur noch {remaining} Legrand-API-Aufrufe. Die geplante Abfrage ist bis Mitternacht pausiert; von der Cloud gesendete Änderungen kommen weiterhin an. Dieser Hinweis verschwindet von selbst, sobald die Abfrage wieder läuft."
+    },
+    "command_cool_down": {
+      "message": "Befehl für {device} nicht gesendet: Die Integration ist pausiert (Cool-Down nach einem Anfragelimit der Legrand-Cloud). Versuche es später erneut."
+    },
+    "command_no_data": {
+      "message": "Befehl für {device} nicht gesendet: noch keine Daten von der Legrand-Cloud. Versuche es nach der nächsten Aktualisierung erneut."
+    },
+    "command_failed": {
+      "message": "Befehl für {device} fehlgeschlagen: {error}"
+    },
+    "unknown_option": {
+      "message": "Befehl für {device} nicht gesendet: unbekannte Option {option}."
+    }
+  },
+  "issues": {
+    "c2c_unavailable": {
+      "title": "Legrand-Push-Benachrichtigungen (C2C) nicht verfügbar",
+      "description": "Die Legrand-Cloud hat das Push-Abonnement (C2C) für dieses Konto mit HTTP 404 abgelehnt, daher erreichen Änderungen aus der App oder am Thermostat Home Assistant erst bei der nächsten Abfrage. Die Integration arbeitet per Abfrage weiter und wiederholt das Abonnement alle {retry}. Dieses Problem verschwindet von selbst, sobald ein Abonnement gelingt. Bleibt es bestehen, prüfe, ob der C2C-Dienst für dein Legrand-Entwicklerabonnement aktiviert ist."
+    }
   }
 }

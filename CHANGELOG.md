@@ -3,6 +3,26 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [1.5.18] - 2026-11-29
+
+### Added
+- **Problems shown in the Home Assistant UI**, each raised once when it starts
+  and cleared by itself when it ends:
+  - persistent notification per thermostat when its gateway goes offline, and
+    when its API calls keep failing (cleared on the first successful update);
+  - persistent notification when the daily API budget is exhausted and
+    scheduled polling is frozen (cleared when polling resumes);
+  - repair issue while the Legrand cloud refuses the C2C push subscription
+    (HTTP 404, slow retry); cleared when a subscription succeeds.
+  The notifications follow the *Notify Errors* switch; the repair issue does not.
+- Thermostat commands (mode, temperature, preset, program, Boost) that are
+  refused (Cool Down, no data yet, unknown option) or fail now show an error
+  in the UI instead of failing silently. The log line is kept.
+
+### Changed
+- The Cool Down notification text is translated (en, it, de, es, fr, pt).
+  Behaviour unchanged.
+
 ## [1.5.17] - 2026-11-28
 
 ### Fixed

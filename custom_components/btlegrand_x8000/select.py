@@ -12,7 +12,14 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, DEFAULT_MAX_TEMP, DEFAULT_MIN_TEMP
+from .const import (
+    DOMAIN,
+    DEFAULT_MAX_TEMP,
+    DEFAULT_MIN_TEMP,
+    EXC_COMMAND_COOL_DOWN,
+    EXC_COMMAND_FAILED,
+    EXC_UNKNOWN_OPTION,
+)
 from .coordinator import X8000Coordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -210,7 +217,7 @@ class X8000BoostSelect(X8000BaseSelect):
         # Cooldown Protection
         if getattr(self.coordinator, "in_cool_down", False):
             _LOGGER.warning("Command ignored: Integration is in Cool Down (Rate Limit)")
-            return
+            raise self.coordinator.command_error(EXC_COMMAND_COOL_DOWN, self._topology_id)
 
         payload = {}
 
@@ -274,6 +281,8 @@ class X8000BoostSelect(X8000BaseSelect):
             # Revert on Failure
             self._update_state_from_coordinator()
             self.async_write_ha_state()
+            self.coordinator.notify_listeners_only()
+            raise self.coordinator.command_error(EXC_COMMAND_FAILED, self._topology_id, e) from e
         
         # Update diagnostic sensors immediately
         self.coordinator.notify_listeners_only()
@@ -332,12 +341,12 @@ class X8000ProgramSelect(X8000BaseSelect):
         
         if program_number is None:
             _LOGGER.error("Program %s not found", option)
-            return
+            raise self.coordinator.command_error(EXC_UNKNOWN_OPTION, self._topology_id, option=option)
 
         # Cooldown Protection
         if getattr(self.coordinator, "in_cool_down", False):
             _LOGGER.warning("Command ignored: Integration is in Cool Down (Rate Limit)")
-            return
+            raise self.coordinator.command_error(EXC_COMMAND_COOL_DOWN, self._topology_id)
 
         function = self._thermostat_data.get("function", "heating")
         
@@ -368,6 +377,8 @@ class X8000ProgramSelect(X8000BaseSelect):
             # Revert on Failure
             self._update_state_from_coordinator()
             self.async_write_ha_state()
+            self.coordinator.notify_listeners_only()
+            raise self.coordinator.command_error(EXC_COMMAND_FAILED, self._topology_id, e) from e
 
         # Update diagnostic sensors immediately
         self.coordinator.notify_listeners_only()

@@ -148,7 +148,7 @@ the running coordinator and persist to the config entry) — no reload needed.
 | **Smart Energy Saving** | Switch | `ON` | — | Enables adaptive per-device scheduling (passive devices polled less often) and the budget safety net. |
 | **Daily API Quota** | Number | `500` | 100–10000 | Your Legrand account's daily call limit. Drives the budget safety net. (Starter Kit default is 500.) |
 | **Cool Down Interval** | Number | `60 min` | 15–180 min | Pause duration after a rate-limit / auth failure before the next attempt. |
-| **Notify Errors** | Switch | `ON` | — | Raise a persistent notification when the integration pauses due to an API error. |
+| **Notify Errors** | Switch | `ON` | — | Raise persistent notifications for Cool Down, offline gateways, persistent API errors and an exhausted daily budget. |
 | **Webhook Debounce** | Number | `1.0 s` | 0.5–5.0 s | Coalescing window for rapid webhook bursts (e.g. sliding the device's touch bar). |
 
 > **Rule of thumb.** *Fewer calls:* raise **Update Interval** and/or **Passive Zone Multiplier**, or lower **Daily API Quota** (throttling engages sooner). *More responsive:* lower both. `Smart Energy Saving = OFF` ignores both axes and polls every device at the fixed **Update Interval**.
@@ -208,9 +208,16 @@ before probing again, so a temporary ban isn't extended by continued hammering.
 > 60 min default is deliberately cautious.
 
 **Notify Errors** — `switch`, default **ON**.
-When on, entering cool-down raises a **persistent notification** in the HA sidebar and
-fires a `btlegrand_x8000_event` (`type: rate_limit_exceeded`) on the event bus, which
-you can hang an automation off. Turn it off for a silent, self-healing recovery.
+When on, the integration raises a **persistent notification** in the HA sidebar when it
+enters Cool Down, when a thermostat's gateway goes offline, when API calls for a
+thermostat keep failing, and when the daily API budget is exhausted (polling frozen).
+Each notice is raised once, when the problem starts, and disappears by itself when
+it clears. Entering Cool Down also fires a `btlegrand_x8000_event`
+(`type: rate_limit_exceeded`) on the event bus, which you can hang an automation off.
+Turn it off for a silent, self-healing recovery. Two things are shown regardless of
+this switch: a **repair issue** (Settings → Repairs) while the Legrand cloud refuses
+the push (C2C) subscription, and an **error message** in the UI when a thermostat
+command is refused (Cool Down, no data yet) or fails.
 > *Example.* Keep it on to get pinged the first time your quota is too low for your
 > setup; automate on the bus event to, say, flash a light or send a phone notification.
 
@@ -432,7 +439,7 @@ Under the singleton *"BtLegrand Service"* device:
 | **Cool Down Interval** | `number` | Post-error pause. |
 | **Webhook Debounce** | `number` | Push coalescing window. |
 | **Daily API Quota** | `number` | Account limit for the budget net. |
-| **Notify Errors** | `switch` | Persistent notification on error. |
+| **Notify Errors** | `switch` | Persistent notifications on Cool Down, offline gateway, API errors, frozen budget. |
 | **Smart Energy Saving** | `switch` | Adaptive scheduling on/off. |
 | **Force Token Refresh** | `button` | Manually renews the OAuth token (works even when auth is broken). |
 | **API Call Count (global)** | `sensor` | Diagnostic: total calls today (resets at midnight). |

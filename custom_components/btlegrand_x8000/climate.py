@@ -22,6 +22,10 @@ from .const import (
     DEFAULT_MIN_TEMP,
     FALLBACK_BOOST_SETPOINT,
     FALLBACK_MANUAL_SETPOINT,
+    EXC_COMMAND_COOL_DOWN,
+    EXC_COMMAND_FAILED,
+    EXC_COMMAND_NO_DATA,
+    EXC_UNKNOWN_OPTION,
 )
 from .coordinator import X8000Coordinator, program_number
 
@@ -246,11 +250,11 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
         """Set new target hvac mode."""
         if self.coordinator.data is None:
             _LOGGER.warning("Cannot set HVAC mode: Data not available (Rate Limit active)")
-            return
+            raise self.coordinator.command_error(EXC_COMMAND_NO_DATA, self._topology_id)
 
         if getattr(self.coordinator, "in_cool_down", False):
             _LOGGER.warning("Command ignored: Integration is in Cool Down (Rate Limit)")
-            return
+            raise self.coordinator.command_error(EXC_COMMAND_COOL_DOWN, self._topology_id)
 
         curr_data = self.coordinator.data.get(self._topology_id, {})
         function = curr_data.get("function", "heating")
@@ -318,6 +322,8 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
             # Revert on Failure
             self._update_state_from_coordinator()
             self.async_write_ha_state()
+            self.coordinator.notify_listeners_only()
+            raise self.coordinator.command_error(EXC_COMMAND_FAILED, self._topology_id, e) from e
         
         self.coordinator.notify_listeners_only()
 
@@ -329,11 +335,11 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
 
         if self.coordinator.data is None:
              _LOGGER.warning("Cannot set temperature: Data not available (Rate Limit active)")
-             return
+             raise self.coordinator.command_error(EXC_COMMAND_NO_DATA, self._topology_id)
              
         if getattr(self.coordinator, "in_cool_down", False):
             _LOGGER.warning("Command ignored: Integration is in Cool Down (Rate Limit)")
-            return
+            raise self.coordinator.command_error(EXC_COMMAND_COOL_DOWN, self._topology_id)
 
         curr_data = self.coordinator.data.get(self._topology_id, {})
         function = curr_data.get("function", "heating")
@@ -394,6 +400,8 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
              # Revert on Failure
              self._update_state_from_coordinator()
              self.async_write_ha_state()
+             self.coordinator.notify_listeners_only()
+             raise self.coordinator.command_error(EXC_COMMAND_FAILED, self._topology_id, e) from e
         
         self.coordinator.notify_listeners_only()
 
@@ -401,11 +409,11 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
         """Set new preset mode (Boost or Program)."""
         if self.coordinator.data is None:
             _LOGGER.warning("Cannot set Preset: Data not available")
-            return
+            raise self.coordinator.command_error(EXC_COMMAND_NO_DATA, self._topology_id)
 
         if getattr(self.coordinator, "in_cool_down", False):
             _LOGGER.warning("Command ignored: Integration is in Cool Down")
-            return
+            raise self.coordinator.command_error(EXC_COMMAND_COOL_DOWN, self._topology_id)
 
         curr_data = self.coordinator.data.get(self._topology_id, {})
         function = curr_data.get("function", "heating")
@@ -444,7 +452,9 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
                 }
             else:
                 _LOGGER.warning("Unknown preset mode: %s", preset_mode)
-                return
+                raise self.coordinator.command_error(
+                    EXC_UNKNOWN_OPTION, self._topology_id, option=preset_mode
+                )
 
         _LOGGER.info("Setting Preset %s for %s", preset_mode, self._device_name)
         self._last_command_payload = payload
@@ -477,6 +487,8 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
             # Revert on Failure
             self._update_state_from_coordinator()
             self.async_write_ha_state()
+            self.coordinator.notify_listeners_only()
+            raise self.coordinator.command_error(EXC_COMMAND_FAILED, self._topology_id, e) from e
 
         self.coordinator.notify_listeners_only()
 
