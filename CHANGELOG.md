@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.5.21] - 2026-11-29
 
 ### Changed
 - **Errors are no longer silently swallowed.** Entity state writes no longer
