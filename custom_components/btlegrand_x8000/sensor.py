@@ -185,6 +185,11 @@ class X8000BaseSensor(CoordinatorEntity, SensorEntity):
         Enhanced logic to handle mixed key types (e.g., list indices as strings).
         """
         def get_item(container, key):
+            """Return container[key] for a dict, list or tuple, else None.
+
+            Dict keys are tried as given, then as str; list indices may come
+            as digit strings. Never raises, so reduce() walks the whole path.
+            """
             # Handle Dictionary
             if isinstance(container, dict):
                 # Try explicit key first, then stringified key
@@ -210,8 +215,10 @@ class X8000BaseSensor(CoordinatorEntity, SensorEntity):
                 return cast_type(value)
             
             return value if value is not None else default
-        except Exception:
-            # Catch-all for unexpected structure changes to prevent crash
+        except (TypeError, ValueError):
+            # Only cast_type() can raise here: get_item() returns None for a
+            # missing key or index, so a changed payload shape already falls
+            # back to `default`. A value the cast rejects does the same.
             return default
 
 
@@ -455,11 +462,13 @@ class X8000BoostTimeRemainingSensor(X8000BaseSensor):
 
     @property
     def available(self) -> bool:
-        # UX Improvement
-        # Always available, so it shows 0 when inactive instead of "Unavailable"
-        if not super().available:
-            return False
-        return True
+        """Follow only the coordinator's last update result.
+
+        Unlike the other thermostat sensors there is no check on the boost
+        field: with no boost active the sensor shows 0 instead of going
+        "Unavailable".
+        """
+        return super().available
 
     @property
     def native_value(self) -> int | None:
@@ -554,10 +563,10 @@ class X8000GlobalApiCountSensor(CoordinatorEntity, SensorEntity):
     def _async_handle_any_update(self) -> None:
         """Called on EVERY coordinator update attempt (success or fail)."""
         _LOGGER.debug("API Count sensor caught ANY coordinator event")
-        try:
-            self.async_write_ha_state()
-        except Exception as e:
-            _LOGGER.error("Failed to update API Count sensor: %s", e)
+        # No try/except: DataUpdateCoordinator.async_update_listeners already
+        # catches and logs (with traceback) an error raised by one listener and
+        # goes on with the others.
+        self.async_write_ha_state()
 
     @callback
     def _handle_coordinator_update(self) -> None:
@@ -606,10 +615,10 @@ class X8000SkippedPollsSensor(CoordinatorEntity, SensorEntity):
     @callback
     def _async_handle_any_update(self) -> None:
         """Called on EVERY coordinator update attempt."""
-        try:
-            self.async_write_ha_state()
-        except Exception:
-            pass
+        # No try/except: DataUpdateCoordinator.async_update_listeners already
+        # catches and logs (with traceback) an error raised by one listener and
+        # goes on with the others.
+        self.async_write_ha_state()
 
     @callback
     def _handle_coordinator_update(self) -> None:
@@ -670,10 +679,10 @@ class X8000TokenExpirySensor(CoordinatorEntity, SensorEntity):
     @callback
     def _async_handle_any_update(self) -> None:
         """Called on EVERY coordinator update attempt."""
-        try:
-            self.async_write_ha_state()
-        except Exception:  # pylint: disable=broad-exception-caught
-            pass
+        # No try/except: DataUpdateCoordinator.async_update_listeners already
+        # catches and logs (with traceback) an error raised by one listener and
+        # goes on with the others.
+        self.async_write_ha_state()
 
     @callback
     def _handle_coordinator_update(self) -> None:
@@ -736,13 +745,15 @@ class X8000PollingTierSensor(CoordinatorEntity, SensorEntity):
 
     @callback
     def _async_handle_any_update(self) -> None:
-        try:
-            self.async_write_ha_state()
-        except Exception:
-            pass
+        """Write the entity state after every coordinator update attempt."""
+        # No try/except: DataUpdateCoordinator.async_update_listeners already
+        # catches and logs (with traceback) an error raised by one listener and
+        # goes on with the others.
+        self.async_write_ha_state()
 
     @callback
     def _handle_coordinator_update(self) -> None:
+        """Standard update handler."""
         self._async_handle_any_update()
 
 
@@ -798,13 +809,15 @@ class X8000ProjectedCallsSensor(CoordinatorEntity, SensorEntity):
 
     @callback
     def _async_handle_any_update(self) -> None:
-        try:
-            self.async_write_ha_state()
-        except Exception:
-            pass
+        """Write the entity state after every coordinator update attempt."""
+        # No try/except: DataUpdateCoordinator.async_update_listeners already
+        # catches and logs (with traceback) an error raised by one listener and
+        # goes on with the others.
+        self.async_write_ha_state()
 
     @callback
     def _handle_coordinator_update(self) -> None:
+        """Standard update handler."""
         self._async_handle_any_update()
 
 

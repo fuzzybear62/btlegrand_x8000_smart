@@ -218,6 +218,7 @@ class X8000ApiError(Exception):
         self, text: str = "", *, status: int | None = None,
         message: str = "", ref: str = "",
     ) -> None:
+        """Keep the HTTP status and the cloud's message/ref next to the text."""
         super().__init__(text)
         self.status = status
         self.message = message
@@ -485,20 +486,14 @@ class X8000Api:
         # Attempt to extract Thermostat ID from URL
         # Pattern: .../modules/parameter/id/value/{module_id}
         # or .../value/{module_id}/programlist
-        try:
-            if "/value/" in url:
-                parts = url.split("/value/")
-                if len(parts) > 1:
-                    # The ID is the next segment after 'value/'
-                    # Handle potential trailing paths like '/programlist'
-                    remainder = parts[1]
-                    device_id = remainder.split("/")[0]
-                    
-                    if device_id:
-                        self.usage_stats[device_id] = self.usage_stats.get(device_id, 0) + 1
-        except Exception:
-            # Parsing errors should never block the request
-            pass
+        # Plain str operations on our own URL: nothing here can raise, so no
+        # try/except (a silent catch-all would only hide a real bug, ENG-14).
+        if "/value/" in url:
+            # The ID is the next segment after 'value/'; drop any trailing
+            # path such as '/programlist'.
+            device_id = url.split("/value/", 1)[1].split("/")[0]
+            if device_id:
+                self.usage_stats[device_id] = self.usage_stats.get(device_id, 0) + 1
 
     async def _async_request(
         self, method: str, url: str, payload: dict | None = None,
@@ -852,14 +847,21 @@ class X8000Api:
         return EndpointHealth()
 
     async def get_plants(self) -> dict[str, Any]:
+        """GET the plants of the account (counts against the daily quota)."""
         url = f"{DEFAULT_API_BASE_URL}{THERMOSTAT_API_ENDPOINT}{PLANTS}"
         return await self._async_request("GET", url)
 
     async def get_topology(self, plant_id: str) -> dict[str, Any]:
+        """GET the modules of one plant (counts against the daily quota)."""
         url = f"{DEFAULT_API_BASE_URL}{THERMOSTAT_API_ENDPOINT}{PLANTS}/{plant_id}{TOPOLOGY}"
         return await self._async_request("GET", url)
 
     async def get_chronothermostat_status(self, plant_id: str, module_id: str) -> dict[str, Any]:
+        """GET the status of one thermostat module: the per-cycle poll read.
+
+        Counts against the daily quota once per module; the API has no
+        plant-wide status read (it answers 404).
+        """
         url = (
             f"{DEFAULT_API_BASE_URL}"
             f"{THERMOSTAT_API_ENDPOINT}/chronothermostat/thermoregulation/"
@@ -870,6 +872,10 @@ class X8000Api:
     async def set_chronothermostat_status(
         self, plant_id: str, module_id: str, data: dict[str, Any]
     ) -> dict[str, Any]:
+        """POST a command (mode, setpoint, boost) to one thermostat module.
+
+        Counts against the daily quota; `data` is the Smarther payload.
+        """
         url = (
             f"{DEFAULT_API_BASE_URL}"
             f"{THERMOSTAT_API_ENDPOINT}/chronothermostat/thermoregulation/"
@@ -878,6 +884,7 @@ class X8000Api:
         return await self._async_request("POST", url, payload=data)
 
     async def get_chronothermostat_programlist(self, plant_id: str, module_id: str) -> dict[str, Any]:
+        """GET the program list of one thermostat module (counts against the daily quota)."""
         url = (
             f"{DEFAULT_API_BASE_URL}"
             f"{THERMOSTAT_API_ENDPOINT}/chronothermostat/thermoregulation/"
@@ -893,10 +900,16 @@ class X8000Api:
     # exist only for an optional manual cleanup (e.g. if the external URL changes
     # across installs and old subscriptions accumulate). Do not auto-call them.
     async def get_subscriptions_c2c_notifications(self) -> dict[str, Any]:
+        """GET the C2C subscriptions of the account (manual cleanup only)."""
         url = f"{DEFAULT_API_BASE_URL}{THERMOSTAT_API_ENDPOINT}/subscription"
         return await self._async_request("GET", url)
 
     async def set_subscribe_c2c_notifications(self, plant_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        """POST a C2C push subscription for one plant to the webhook in `data`.
+
+        Legrand validates the webhook during the request, hence the longer
+        timeout; 409 "already active" is treated as success by the caller.
+        """
         url = f"{DEFAULT_API_BASE_URL}{THERMOSTAT_API_ENDPOINT}{PLANTS}/{plant_id}/subscription"
         # Longer ceiling for the slow webhook-validating POST; timeout retries are
         # owned by the C2C backoff (_schedule_c2c_retry), not the HTTP layer, so a
@@ -911,6 +924,7 @@ class X8000Api:
 
     # Manual cleanup only (see note above get_subscriptions_c2c_notifications).
     async def delete_subscribe_c2c_notifications(self, plant_id: str, subscription_id: str) -> dict[str, Any]:
+        """DELETE one C2C subscription of a plant (manual cleanup only)."""
         url = (
             f"{DEFAULT_API_BASE_URL}"
             f"{THERMOSTAT_API_ENDPOINT}"

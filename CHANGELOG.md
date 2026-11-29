@@ -3,6 +3,18 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- **Errors are no longer silently swallowed.** Entity state writes no longer
+  wrap `async_write_ha_state()` in a silent `except`: Home Assistant's
+  coordinator already logs a failing listener with its traceback and goes on
+  with the others. The per-module usage counter and the nested-value reader
+  of the sensors drop their catch-all (the reader now catches only a failed
+  type cast).
+- Docstrings in technical English on the API endpoint wrappers, the C2C
+  retry callback and the remaining undocumented entity methods.
+
 ## [1.5.20] - 2026-11-29
 
 ### Changed

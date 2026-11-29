@@ -76,10 +76,10 @@ class X8000AuthProblemBinarySensor(CoordinatorEntity, BinarySensorEntity):
     @callback
     def _async_handle_any_update(self) -> None:
         """Called on EVERY coordinator update attempt (success or fail)."""
-        try:
-            self.async_write_ha_state()
-        except Exception:  # pylint: disable=broad-exception-caught
-            pass
+        # No try/except: DataUpdateCoordinator.async_update_listeners already
+        # catches and logs (with traceback) an error raised by one listener and
+        # goes on with the others.
+        self.async_write_ha_state()
 
     @callback
     def _handle_coordinator_update(self) -> None:

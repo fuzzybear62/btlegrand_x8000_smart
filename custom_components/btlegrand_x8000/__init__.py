@@ -201,6 +201,11 @@ def _schedule_c2c_retry(
     schedule_level = logging.DEBUG if deferred else progress_level
 
     async def _retry(_now=None):
+        """Run one C2C subscription attempt for the plants still pending.
+
+        Deferred while a Cool Down is active; re-arms the backoff for the
+        plants that fail again, and never arms a timer during unload.
+        """
         coordinator.c2c_retry_unsub = None
         if coordinator.c2c_unloading:
             return

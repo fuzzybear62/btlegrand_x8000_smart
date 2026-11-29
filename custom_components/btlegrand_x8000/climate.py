@@ -493,7 +493,9 @@ class X8000Climate(CoordinatorEntity, ClimateEntity):
         self.coordinator.notify_listeners_only()
 
     async def async_turn_off(self) -> None:
+        """Turn the thermostat off (HVAC mode OFF)."""
         await self.async_set_hvac_mode(HVACMode.OFF)
 
     async def async_turn_on(self) -> None:
+        """Turn the thermostat on in AUTO, i.e. back to its weekly program."""
         await self.async_set_hvac_mode(HVACMode.AUTO)
