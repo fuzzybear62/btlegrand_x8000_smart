@@ -3,6 +3,24 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [1.5.20] - 2026-11-29
+
+### Changed
+- **Daily API usage follows Legrand's quota day (00:00 UTC).** The call and
+  skip counters, the *Projected Daily Calls* sensor and the budget tiers now
+  reset and plan at 00:00 UTC, when Legrand resets the 500 calls/day quota
+  (observed; Legrand's public documentation does not state the time), instead
+  of local midnight. In Central Europe the old counter reset 1–2 h early and
+  believed it had a fresh quota while Legrand still counted the old day. The
+  stored counter is kept across the upgrade (a date ahead of the UTC day is
+  not reset). Daily history charts still bucket by the local day.
+
+### Removed
+- **C2C repair issue.** Legrand's push service answers 404 for the account and
+  there is nothing to fix in Home Assistant or on the developer portal, so the
+  repair issue added in 1.5.18 is gone; the one-time WARNING in the log stays.
+  An issue left by 1.5.18–1.5.19 is deleted at setup.
+
 ## [1.5.19] - 2026-11-29
 
 ### Fixed

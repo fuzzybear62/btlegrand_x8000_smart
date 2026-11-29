@@ -175,7 +175,7 @@
       "message": "Orçamento diário da API esgotado"
     },
     "notification_budget_frozen_message": {
-      "message": "Restam apenas {remaining} chamadas à API Legrand para hoje. As consultas agendadas estão em pausa até à meia-noite; as alterações enviadas pela cloud continuam a chegar. Este aviso desaparece sozinho quando as consultas forem retomadas."
+      "message": "Restam apenas {remaining} chamadas à API Legrand para hoje. As consultas agendadas estão em pausa até à reposição da quota às 00:00 UTC; as alterações enviadas pela cloud continuam a chegar. Este aviso desaparece sozinho quando as consultas forem retomadas."
     },
     "command_cool_down": {
       "message": "Comando para {device} não enviado: a integração está em pausa (Cool Down após um limite de pedidos da cloud Legrand). Tente mais tarde."
@@ -188,12 +188,6 @@
     },
     "unknown_option": {
       "message": "Comando para {device} não enviado: opção desconhecida {option}."
-    }
-  },
-  "issues": {
-    "c2c_unavailable": {
-      "title": "Notificações push Legrand (C2C) indisponíveis",
-      "description": "A cloud Legrand recusou a subscrição push (C2C) para esta conta com HTTP 404, por isso as alterações feitas na app ou no termóstato só chegam ao Home Assistant na consulta seguinte. A integração continua a funcionar por consulta e repete a subscrição a cada {retry}. Este problema fecha-se sozinho quando uma subscrição for bem-sucedida. Se persistir, verifique se o serviço C2C está ativo na sua subscrição de programador Legrand."
     }
   }
 }

@@ -51,7 +51,8 @@ volume stays inside the quota.
 - **Adaptive "smart" polling** — poll frequency is derived per device from its
   current mode, so idle/unused zones cost far fewer API calls than active ones.
 - **Budget safety net** — a stateless throttle that widens polling intervals as the
-  remaining daily quota shrinks, so the account reaches midnight without a ban.
+  remaining daily quota shrinks, so the account reaches the quota reset (00:00 UTC)
+  without a ban.
 - **Fail-fast + cool-down** — an authentication or rate-limit failure on a single
   device aborts the whole cycle immediately and enters a timed cool-down, instead of
   hammering the API into a longer ban.
@@ -215,9 +216,10 @@ Each notice is raised once, when the problem starts, and disappears by itself wh
 it clears. Entering Cool Down also fires a `btlegrand_x8000_event`
 (`type: rate_limit_exceeded`) on the event bus, which you can hang an automation off.
 Turn it off for a silent, self-healing recovery. Two things are shown regardless of
-this switch: a **repair issue** (Settings → Repairs) while the Legrand cloud refuses
-the push (C2C) subscription, and an **error message** in the UI when a thermostat
-command is refused (Cool Down, no data yet) or fails.
+this switch: a one-time **WARNING** in the log when the Legrand cloud refuses the
+push (C2C) subscription (it is on Legrand's side; polling keeps working), and an
+**error message** in the UI when a thermostat command is refused (Cool Down, no data
+yet) or fails.
 > *Example.* Keep it on to get pinged the first time your quota is too low for your
 > setup; automate on the bus event to, say, flash a light or send a phone notification.
 
@@ -284,7 +286,7 @@ config_flow ──► __init__.async_setup_entry
 
 - **`X8000Api`** — serialized HTTP client (`Semaphore(1)`, one in-flight
   request), OAuth token refresh on `401`, rate-limit handling on `429`, and a
-  persistent usage counter (per-device + global, reset at midnight).
+  persistent usage counter (per-device + global, reset at 00:00 UTC).
 - **`X8000Coordinator`** — a `DataUpdateCoordinator` holding all live tuning state.
   It runs the adaptive poll loop *and* ingests webhook pushes, then fans both out to
   the entities.
@@ -343,7 +345,7 @@ fixed magic numbers: thresholds scale with the quota, active intervals scale wit
 
 **Frozen** is the end-of-day safety floor: with almost no budget left, scheduled
 polls stop entirely and the integration relies on the free webhook push until the
-quota resets at local midnight. This prevents a self-inflicted rate-limit ban.
+quota resets at 00:00 UTC. This prevents a self-inflicted rate-limit ban.
 
 **Time-aware pacing (relaxation only).** The Economy / Survival tiers above are
 additionally *vetoed* whenever the **Projected Daily Calls** figure is still within
@@ -442,10 +444,10 @@ Under the singleton *"BtLegrand Service"* device:
 | **Notify Errors** | `switch` | Persistent notifications on Cool Down, offline gateway, API errors, frozen budget. |
 | **Smart Energy Saving** | `switch` | Adaptive scheduling on/off. |
 | **Force Token Refresh** | `button` | Manually renews the OAuth token (works even when auth is broken). |
-| **API Call Count (global)** | `sensor` | Diagnostic: total calls today (resets at midnight). |
+| **API Call Count (global)** | `sensor` | Diagnostic: total calls this quota day (resets at 00:00 UTC). |
 | **Smart Polling Skips** | `sensor` | Diagnostic: polls avoided by the optimizer. |
 | **Polling Tier** | `sensor` | Diagnostic: current throttle tier (disabled/normal/economy/survival/frozen) + enforced intervals in attributes. |
-| **Projected Daily Calls** | `sensor` | Diagnostic: calls we are on track to make by midnight; compare to the quota. |
+| **Projected Daily Calls** | `sensor` | Diagnostic: calls we are on track to make by the 00:00 UTC reset; compare to the quota. |
 | **Token Expiry** | `sensor` | Diagnostic (timestamp): when the current OAuth access token expires; `proactive_refresh_count` attribute counts pre-emptive renewals. |
 | **Authentication Problem** | `binary_sensor` | Diagnostic (problem): **on** only when auth is *permanently* broken and reauth is required — a transient blip does not trip it. |
 
@@ -464,12 +466,13 @@ and the three counters explain "where did today's calls go?". Two further
 answer "is my connection to Legrand about to need attention?" (see below).
 
 **API Call Count (Global)** — `sensor`, unit `calls`, state class `total_increasing`.
-The running total of API calls made today across every device. Resets to `0` at local
-midnight and is persisted to `.storage/btlegrand_x8000.api_usage`, so it survives
+The running total of API calls made this quota day across every device. Resets to `0`
+at 00:00 UTC, when Legrand resets the quota (observed behaviour; Legrand's public
+documentation does not state the reset time), and is persisted to `.storage/btlegrand_x8000.api_usage`, so it survives
 restarts (a mid-day HA restart does **not** re-arm your whole quota). This is the raw
 `calls_used` that the budget net subtracts from **Daily API Quota**.
-> *Example.* Reading `264` at 18:00 against a 500 quota means 236 calls of headroom
-> left for the evening — comfortable. The same `264` at 10:00 would be a warning sign
+> *Example.* Reading `264` at 18:00 UTC against a 500 quota means 236 calls of headroom
+> left for the evening — comfortable. The same `264` at 10:00 UTC would be a warning sign
 > (see Projected Daily Calls).
 
 **API Usage (Per Device)** — `sensor` (one per thermostat), unit `calls`.
@@ -484,9 +487,10 @@ breakdown is what makes an over-budget day diagnosable.
 A running tally of poll cycles the optimizer *chose not to make* — because a passive
 zone wasn't due yet, or because the Frozen tier paused scheduled polling. It's the
 direct measure of how much work smart polling saved you; a rising number is good.
-Like *API Call Count*, it is **persisted across reloads and reset only at local
-midnight**, so the live value and the *skips/day* history chart (which reads
-long-term statistics via `change`) agree.
+Like *API Call Count*, it is **persisted across reloads and reset only at 00:00
+UTC**. The *skips/day* history chart (which reads long-term statistics via `change`)
+buckets by your local day, so when your time zone is not UTC each chart day mixes
+two quota days; the total over several days still agrees.
 > *Example.* 3 passive zones on the default 4× each skip 3 of every 4 cycles, so over
 > a day this climbs by a few hundred. If it's stuck near `0`, either all zones are
 > active or **Smart Energy Saving** is off — you're paying full price.
@@ -498,16 +502,17 @@ cadence being enforced so the behaviour is observable, not guessed:
 > *Example.* `normal` with `active_interval_min: 15, passive_interval_min: 60` is the
 > healthy resting state. Seeing `economy` (`active 30 / passive 120`) mid-afternoon
 > means budget dropped under 20% *and* your pace was projected to overshoot. `frozen`
-> means scheduled polling is paused until midnight and you're coasting on webhooks —
+> means scheduled polling is paused until the 00:00 UTC reset and you're coasting on webhooks —
 > data still updates on real changes, it just won't self-poll.
 
 **Projected Daily Calls** — `sensor`, unit `calls`, state class `measurement`.
-Today's usage extrapolated to midnight: `calls_used ÷ fraction_of_day_elapsed`. This
+The quota day's usage extrapolated to the 00:00 UTC reset:
+`calls_used ÷ fraction_of_day_elapsed`. This
 is the **single best gauge of real effectiveness** and the input to the pacing veto.
 Attributes: `daily_quota`, `over_budget` (`true` when the projection exceeds the
-quota). During roughly the first hour of the day it reports the raw count instead,
+quota). During roughly the first hour of the quota day (from 00:00 UTC) it reports the raw count instead,
 because dividing by a tiny elapsed-fraction would be wildly noisy.
-> *Example.* `264` used at 18:00 = 0.75 of the day → projected `264 ÷ 0.75 = 352`.
+> *Example.* `264` used at 18:00 UTC = 0.75 of the day → projected `264 ÷ 0.75 = 352`.
 > That's under the 500 quota (`over_budget: false`), so the pacing veto keeps you at
 > **normal** cadence even as raw budget shrinks. If instead you'd burned `264` by
 > 10:00 (0.42 of day) → projected `≈ 629` (`over_budget: true`): the current pace
@@ -604,7 +609,7 @@ The integration follows Home Assistant's standard level conventions:
 | Level | When it is used | Examples |
 | --- | --- | --- |
 | `DEBUG` | Verbose per-cycle / developer detail. Off by default. | webhook merge results, per-device skip decisions, token-refresh plumbing, raw HTTP status. |
-| `INFO` | Sparse operational milestones — setup steps, user-initiated actions, once-per-day/hour events. | setup started, C2C subscribed, user changed a setting, quota reset at midnight, token persisted. |
+| `INFO` | Sparse operational milestones — setup steps, user-initiated actions, once-per-day/hour events. | setup started, C2C subscribed, user changed a setting, quota reset at 00:00 UTC, token persisted. |
 | `WARNING` | Unexpected but automatically handled. | `401` triggering a refresh, transient `5xx` being retried, entering *Survival* budget mode, a per-device update returning a bad status. |
 | `ERROR` | A terminal failure the user may need to act on. | non-retriable `4xx` auth failure (bad credentials / code), token refresh giving up, `429` persistent rate limit, unexpected exceptions. |
 

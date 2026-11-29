@@ -216,7 +216,7 @@
       "message": "Daily API budget exhausted"
     },
     "notification_budget_frozen_message": {
-      "message": "Only {remaining} Legrand API calls are left for today. Scheduled polling is paused until midnight; changes pushed by the cloud still arrive. This notice disappears by itself when polling resumes."
+      "message": "Only {remaining} Legrand API calls are left for today. Scheduled polling is paused until the quota reset at 00:00 UTC; changes pushed by the cloud still arrive. This notice disappears by itself when polling resumes."
     },
     "command_cool_down": {
       "message": "Command for {device} not sent: the integration is paused (Cool Down after a rate limit from the Legrand cloud). Try again later."
@@ -229,12 +229,6 @@
     },
     "unknown_option": {
       "message": "Command for {device} not sent: unknown option {option}."
-    }
-  },
-  "issues": {
-    "c2c_unavailable": {
-      "title": "Legrand push notifications (C2C) not available",
-      "description": "The Legrand cloud refused the push (C2C) subscription for this account with HTTP 404, so changes made in the app or on the thermostat reach Home Assistant only at the next poll. The integration keeps working by polling and retries the subscription every {retry}. This issue clears by itself when a subscription succeeds. If it persists, check that the C2C service is enabled for your Legrand developer subscription."
     }
   }
 }

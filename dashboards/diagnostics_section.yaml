@@ -14,6 +14,10 @@
 #   3. Recorder + long-term statistics enabled (default in HA). The 30-day charts
 #      read HA statistics, so they populate from the moment stats start; the
 #      "today" charts read state history and are immediate.
+#      Day boundaries: the counters reset at 00:00 UTC (Legrand's quota day),
+#      while `span: start: day` and `period: day` use your local day, so in a
+#      non-UTC zone the call count drops inside the "today" charts and each
+#      daily bar mixes two quota days.
 #
 # HOW TO ADD
 #   Dashboard -> ⋮ "Edit dashboard" -> ⋮ "Raw configuration editor" -> paste
@@ -21,7 +25,7 @@
 #
 # ENTITY IDS  (assume the default service-device name "BtLegrand Service";
 #   verify under Developer Tools -> States, filter "btlegrand")
-#     sensor.btlegrand_service_api_call_count        (total_increasing, resets @midnight)
+#     sensor.btlegrand_service_api_call_count        (total_increasing, resets @00:00 UTC)
 #     sensor.btlegrand_service_projected_daily_calls (measurement)
 #     sensor.btlegrand_service_polling_tier          (enum: disabled/normal/economy/survival/frozen)
 #     sensor.btlegrand_service_smart_polling_skips   (total_increasing)
@@ -94,7 +98,7 @@ sections:
           - type: custom:apexcharts-card
             header:
               show: true
-              title: Proiezione a mezzanotte
+              title: Proiezione al reset quota (00:00 UTC)
               show_states: true
             chart_type: radialBar
             series:

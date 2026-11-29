@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
 import aiohttp
@@ -172,8 +172,34 @@ def _coerce_datetime(value):
         return value
     return dt_util.parse_datetime(value)
 
+# QUOTA DAY
+# Legrand resets the daily call quota at 00:00 UTC (source in const.py, next
+# to QUOTA_DAY_LENGTH). Every daily counter (call_count, skip_count) and the
+# projection follow this day, not the Home Assistant local day, so the budget
+# plans against the window Legrand actually counts. Single source: api.py and
+# coordinator.py both use quota_day_start()/quota_day() below.
+
+
+def quota_day_start(now: datetime | None = None) -> datetime:
+    """Return the start (00:00 UTC, timezone-aware) of the quota day of ``now``.
+
+    ``now`` defaults to the current time; an aware datetime in any zone is
+    converted to UTC first. Pure, safe on the event loop.
+    """
+    current = dt_util.utcnow() if now is None else dt_util.as_utc(now)
+    return current.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def quota_day(now: datetime | None = None) -> date:
+    """Return the quota day (UTC calendar date) of ``now`` (default: now)."""
+    return quota_day_start(now).date()
+
+
 # STORAGE CONSTANTS
-# 
+# The usage store ({"date": "YYYY-MM-DD", "stats": {...}}) keeps its version:
+# its shape is unchanged in 1.5.20. Only the meaning of "date" moved from the
+# local day to the UTC quota day, and _load_usage_data reads an old local date
+# as-is with the rule documented there, so no migration step is needed.
 STORAGE_KEY = f"{DOMAIN}.api_usage"
 STORAGE_VERSION = 1
 SAVE_DELAY = 60  # Seconds to wait before writing to disk (Debounce)
@@ -308,8 +334,8 @@ class X8000Api:
         # "thermostat_id": Specific calls for that device.
         self.usage_stats = {"total": 0}
         
-        # Tracks the date currently associated with stats to handle midnight reset
-        self._current_tracking_date = dt_util.now().date() 
+        # Quota day (UTC) the stats belong to; drives the daily reset.
+        self._current_tracking_date = quota_day()
 
         self.api_success_count = 0
         self.api_rate_limit_count = 0
@@ -357,19 +383,19 @@ class X8000Api:
 
     @property
     def skip_count(self) -> int:
-        """Polls skipped by Smart Polling today (persisted, resets at midnight)."""
+        """Polls skipped by Smart Polling this quota day (persisted, resets at 00:00 UTC)."""
         return self.usage_stats.get("skips", 0)
 
     def record_skip(self) -> None:
         """Record a poll skipped by Smart Polling.
 
-        Kept in the same store as ``call_count`` and reset at local midnight, so
+        Kept in the same store as ``call_count`` and reset at 00:00 UTC, so
         the live diagnostic sensor and the statistics-based daily chart agree.
         The previous in-memory counter reset to 0 on every reload/restart, which
         made ``statistics: change`` sum each post-reload climb and inflate the
         daily total (e.g. 382 charted vs 77 live after several reloads).
         """
-        self._check_midnight_reset()
+        self._check_quota_day_reset()
         self.usage_stats["skips"] = self.usage_stats.get("skips", 0) + 1
         self._save_usage_data()
 
@@ -378,7 +404,16 @@ class X8000Api:
         await self._load_usage_data()
 
     async def _load_usage_data(self) -> None:
-        """Load API usage data from disk and reset if new day."""
+        """Load API usage data from disk; reset it if its quota day is over.
+
+        Rule: the stored stats are kept unless their date is before today's
+        UTC quota day. Up to 1.5.19 the date was the local day; east of UTC an
+        upgrade between local midnight and 00:00 UTC finds a stored date one
+        day ahead of the UTC day. Those calls belong to the UTC day still
+        running, so they are kept (never reset, never lost) and re-dated to
+        today's quota day, which then resets at the next 00:00 UTC. A stored
+        date behind the UTC day (a finished quota day) resets.
+        """
         try:
             data = await self._store.async_load()
             if data:
@@ -390,19 +425,20 @@ class X8000Api:
                     # Fallback for legacy data
                     stored_stats = {"total": data.get("count", 0)}
 
-                today = dt_util.now().date()
-                
+                today = quota_day()
+
                 # Convert stored string back to date object for comparison
                 try:
                     stored_date = datetime.strptime(stored_date_str, "%Y-%m-%d").date()
                 except (ValueError, TypeError):
                     stored_date = None
 
-                if stored_date == today:
+                if stored_date is not None and stored_date >= today:
                     self.usage_stats = stored_stats
                     # Ensure 'total' key exists
                     if "total" not in self.usage_stats:
                         self.usage_stats["total"] = 0
+                    # Re-dated to today: see the rule in the docstring.
                     self._current_tracking_date = today
                     _LOGGER.debug("Restored daily API stats: %s", self.usage_stats["total"])
                 else:
@@ -423,12 +459,17 @@ class X8000Api:
             "stats": self.usage_stats,
         }
 
-    def _check_midnight_reset(self):
-        """Check if date changed during runtime and reset counters."""
-        today = dt_util.now().date()
-        if today != self._current_tracking_date:
+    def _check_quota_day_reset(self):
+        """Reset the daily counters when a new UTC quota day has started.
+
+        Only a later day resets (same rule as _load_usage_data): a wall clock
+        stepped back across 00:00 UTC keeps the count instead of zeroing it,
+        which errs on the side of the quota.
+        """
+        today = quota_day()
+        if today > self._current_tracking_date:
             _LOGGER.info(
-                "Midnight crossover detected (Old: %s, New: %s). Resetting Daily Quota.", 
+                "Quota day rollover at 00:00 UTC (Old: %s, New: %s). Resetting Daily Quota.",
                 self._current_tracking_date, today
             )
             self.usage_stats = {"total": 0}
@@ -508,8 +549,8 @@ class X8000Api:
             while attempts < max_attempts:
                 attempts += 1
                 
-                # Runtime Midnight Check
-                self._check_midnight_reset()
+                # Runtime quota-day check (00:00 UTC)
+                self._check_quota_day_reset()
 
                 # Count physical requests (including retries) for accurate Rate Limit tracking
                 # Now using the detailed incrementer

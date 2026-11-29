@@ -17,7 +17,7 @@
 
 template:
   - sensor:
-      # % of today's quota already consumed (0..100+). Drives the "Budget oggi" gauge.
+      # % of this quota day's quota (00:00 UTC reset) already consumed (0..100+). Drives the "Budget oggi" gauge.
       - name: "BtLegrand API Budget Used"
         unique_id: btlegrand_api_budget_used
         unit_of_measurement: "%"
@@ -28,7 +28,7 @@ template:
           {% set quota = states('number.btlegrand_service_daily_api_quota') | float(500) %}
           {{ (used / quota * 100) | round(1) if quota > 0 else 0 }}
 
-      # % of quota we are PROJECTED to reach by midnight (0..100+, >100 = over budget).
+      # % of quota we are PROJECTED to reach by the 00:00 UTC reset (0..100+, >100 = over budget).
       - name: "BtLegrand API Projected Used"
         unique_id: btlegrand_api_projected_used
         unit_of_measurement: "%"

@@ -1,5 +1,7 @@
 """Constants for the Legrand/Bticino Smarther X8000 integration."""
 
+from datetime import timedelta
+
 DOMAIN = "btlegrand_x8000"
 WEBHOOK_ID = f"{DOMAIN}_webhook"
 
@@ -104,6 +106,12 @@ TIER_FROZEN = "frozen"
 # too noisy to be meaningful, so the diagnostic sensor reports the raw count.
 PROJECTION_MIN_DAY_FRACTION = 0.04  # ~ first hour of the day
 
+# Length of the quota day. Legrand resets the daily call quota at 00:00 UTC.
+# Source: the user's observation of the quota (29-11-2026); Legrand's public
+# developer documentation does not state the reset time (to verify if it ever
+# does). The day boundary itself is api.quota_day_start().
+QUOTA_DAY_LENGTH = timedelta(days=1)
+
 # --- C2C (push) subscription retry ---
 # Backoff schedule (seconds) for retrying a failed C2C subscription in the
 # background: a transient cloud error (e.g. HTTP 500) normally clears within
@@ -158,10 +166,11 @@ NOTIFICATION_ID_COOL_DOWN = "bticino_rate_limit_alert"
 NOTIFICATION_ID_GATEWAY_OFFLINE = f"{DOMAIN}_gateway_offline_"
 NOTIFICATION_ID_API_ERROR = f"{DOMAIN}_api_error_"
 NOTIFICATION_ID_BUDGET_FROZEN = f"{DOMAIN}_budget_frozen_"
-# Repair issue (Settings > System > Repairs) for C2C push not available for the
-# account; persistent across restarts. Its id is this key plus the config entry
-# id; the key is also its translation key under "issues".
-ISSUE_C2C_UNAVAILABLE = "c2c_unavailable"
+# Id prefix (plus the config entry id) of the 'C2C not available' repair issue
+# that 1.5.18-1.5.19 created as persistent. 1.5.20 no longer creates it and
+# only deletes the leftover at setup (__init__._delete_legacy_c2c_issue); remove
+# both once no install upgrades from those versions.
+LEGACY_ISSUE_C2C_UNAVAILABLE = "c2c_unavailable"
 # Translation category holding the notification texts. Home Assistant documents
 # no category for persistent notifications; "exceptions" ("Translations for
 # error messages", developers.home-assistant.io/docs/internationalization/core)

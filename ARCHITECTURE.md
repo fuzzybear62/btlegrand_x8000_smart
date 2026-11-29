@@ -36,7 +36,7 @@ Coordinator data shape (flat): `{ topology_id: <chronothermostat dict>, ... }`.
 |------|------:|------|
 | `manifest.json` | 12 | domain `btlegrand_x8000`, cloud_polling, `webhook` dependency, `integration_type: hub` |
 | `const.py` | 179 | DOMAIN, endpoints, `CONF_*` option keys, defaults, tuning bounds, derived tier policy |
-| `__init__.py` | 445 | setup/unload, C2C subscription (+ background retry on transient failure, repair issue while unavailable), webhook registration |
+| `__init__.py` | 420 | setup/unload, C2C subscription (+ background retry on transient failure; one-time cleanup of the 1.5.18–1.5.19 repair issue), webhook registration |
 | `cloud_session.py` | 54 | `async_get_cloud_session` — the one cookie-less aiohttp session for every Legrand cloud call |
 | `auth.py` | 230 | OAuth code exchange + token refresh (cookie-less cloud session) |
 | `api.py` | 872 | `X8000Api` — HTTP, rate-limit/401 handling, usage Store |
@@ -122,8 +122,9 @@ switch, button.
   transient cloud error (e.g. HTTP 500) self-heals without a manual reload.
   While `coordinator.in_cool_down` it defers **without** consuming an attempt
   (DEBUG). If every pending plant failed with `HTTP 404`
-  (`_c2c_unavailable:134`, C2C not available for the account) it logs one
-  WARNING and jumps straight to slow mode. After the schedule is exhausted it
+  (`_c2c_unavailable:153`, C2C not available for the account) it logs one
+  WARNING and jumps straight to slow mode (no repair issue since 1.5.20: the
+  404 is on Legrand's side and the user cannot fix it). After the schedule is exhausted it
   switches **once** (one WARNING)
   to slow mode: a retry every `C2C_SLOW_RETRY` (6 h, `const.py`) until success
   or unload, so push returns by itself after a long Legrand-side fault (each
@@ -166,7 +167,14 @@ switch, button.
 - `usage_stats` (`:70`) — `{"total": n, <device_id>: n, ...}`; per-device counter
   parsed from URL in `_increment_usage_counter:152` (`/value/{id}`); global bump
   `:155`, per-device `:170`. Persisted via HA `Store` (`_save_usage_data`),
-  restored with midnight/date reset (`:110–147`).
+  restored with a date reset (`_load_usage_data`). The day is the **quota day,
+  00:00 UTC** (Legrand's reset, user observation; not in Legrand's public docs):
+  module helpers `quota_day_start()` / `quota_day()` (with `const.QUOTA_DAY_LENGTH`,
+  where the source of the reset time is noted), used by `_check_quota_day_reset` and by `coordinator.projected_daily_calls`. Reset
+  rule: only a later quota day resets; a stored date ahead of the UTC day (an
+  upgrade from ≤ 1.5.19, which stored the local date, between local midnight and
+  00:00 UTC) keeps its stats and is re-dated to today. Store version unchanged
+  (same shape).
 - Request loop status handling: 401 → locked refresh **at most once per
   request**, then one retry; a second 401 raises `AuthBrokenError`
   (re-authentication). 429 → `RateLimitError`; 403 with the Front Door
@@ -225,7 +233,7 @@ Live state initialized in `__init__` from `entry.options`:
 `current_tier`, `current_interval_active`, `current_interval_passive`.
 
 Key methods:
-- `projected_daily_calls` (property) — `call_count / day_fraction` (local day);
+- `projected_daily_calls` (property) — `call_count / day_fraction` (UTC quota day, `api.quota_day_start`);
   returns the raw count before `PROJECTION_MIN_DAY_FRACTION`. Backs the
   *Projected Daily Calls* diagnostic sensor.
 - `_async_update_data:` (adaptive poll loop):
@@ -282,9 +290,10 @@ Key methods:
   - `command_error(key, topology_id, error=None, **placeholders)` → a
     translated `HomeAssistantError` raised by climate/select when a command is
     refused (Cool Down, no data, unknown option) or fails; the log line stays.
-  - C2C unavailable (subscription 404 → slow retry) is a **repair issue**
-    (`__init__._set_c2c_issue`, WARNING, persistent, tied to the config entry),
-    not gated by `notify_errors`, deleted when a subscription succeeds.
+  - C2C unavailable (subscription 404 → slow retry) is log-only: one WARNING
+    on entering slow mode. The persistent repair issue of 1.5.18–1.5.19 is
+    deleted at every setup (`__init__._delete_legacy_c2c_issue`, a no-op when
+    absent) until that cleanup is removed.
 - `apply_optimistic(topology_id, patch)` → merges a command payload into
   `data[topology_id]` so the post-command re-parse reads the new state.
 - `update_from_webhook:796` — debounce via monotonic (`:808`), hybrid plant_map

@@ -18,6 +18,7 @@ from homeassistant.helpers.translation import (
 from homeassistant.util import dt as dt_util  # Added for diagnostic timestamps
 
 from .api import (
+    quota_day_start,
     X8000Api,
     RateLimitError,
     AuthError,
@@ -31,6 +32,7 @@ from .api import (
 )
 from .const import (
     DOMAIN,
+    QUOTA_DAY_LENGTH,
     CONF_UPDATE_INTERVAL,
     DEFAULT_UPDATE_INTERVAL,
     CONF_COOL_DOWN,
@@ -180,7 +182,7 @@ class X8000Coordinator(DataUpdateCoordinator):
         self._last_update_time: dict[str, Any] = {}
         
         # Diagnostic counter for Smart Polling efficiency lives in the API client
-        # (persisted + reset at local midnight, exactly like call_count) and is
+        # (persisted + reset at 00:00 UTC, exactly like call_count) and is
         # surfaced through the ``skipped_count`` property below.
 
         # Smart-polling diagnostics: expose the current throttling state and the
@@ -222,7 +224,7 @@ class X8000Coordinator(DataUpdateCoordinator):
         #
         # 'frozen' is the end-of-day safety floor: when almost no budget is left
         # we stop scheduled polling entirely and rely on the (free) webhook push,
-        # which prevents a self-inflicted rate-limit ban before midnight.
+        # which prevents a self-inflicted rate-limit ban before the 00:00 UTC reset.
 
         # Default: use the user-configured base interval (Normal / smart off).
         current_interval_active = self.normal_interval
@@ -247,7 +249,7 @@ class X8000Coordinator(DataUpdateCoordinator):
             # demonstrably on track: do NOT throttle (economy/survival) even
             # though the absolute remaining budget looks low. This removes the
             # main failure mode of a purely-absolute model (needless throttling
-            # late in the day, e.g. 90 calls left at 23:00). It can only relax,
+            # late in the quota day, e.g. 90 calls left an hour before 00:00 UTC). It can only relax,
             # never tighten, so a one-off burst (which raises the projection)
             # simply falls through to the absolute tiers. The frozen floor is
             # NOT subject to the veto: it is the absolute last-resort guard
@@ -261,7 +263,7 @@ class X8000Coordinator(DataUpdateCoordinator):
                 if _LOGGER.isEnabledFor(logging.WARNING):
                     _LOGGER.warning(
                         "API BUDGET EXHAUSTED (%d left). Freezing scheduled polling "
-                        "until midnight; relying on webhook push.",
+                        "until the quota reset at 00:00 UTC; relying on webhook push.",
                         remaining,
                     )
             elif on_track:
@@ -766,7 +768,7 @@ class X8000Coordinator(DataUpdateCoordinator):
         """Polls skipped by Smart Polling today.
 
         Delegates to the API client, which persists the count across reloads and
-        resets it at local midnight (like call_count), so the live sensor matches
+        resets it at 00:00 UTC (like call_count), so the live sensor matches
         the statistics-based daily chart.
         """
         return self.api.skip_count
@@ -774,18 +776,17 @@ class X8000Coordinator(DataUpdateCoordinator):
     @property
     def projected_daily_calls(self) -> int:
         """
-        Estimate the total API calls we are on track to make by midnight.
+        Estimate the total API calls we are on track to make by the quota reset.
 
         This is the headline effectiveness metric: extrapolate the calls used so
-        far over the fraction of the (local) day already elapsed. Compared against
+        far over the fraction of the quota day already elapsed. Compared against
         the daily quota it tells at a glance whether smart polling is keeping us
-        under budget. call_count resets at local midnight (see api.py), so the day
-        boundary here is intentionally local time too.
+        under budget. call_count resets at 00:00 UTC, Legrand's reset (see
+        api.quota_day_start), so the day here is the same UTC quota day.
         """
         used = self.api.call_count
-        now = dt_util.now()
-        start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        day_fraction = (now - start_of_day).total_seconds() / 86400
+        now = dt_util.utcnow()
+        day_fraction = (now - quota_day_start(now)) / QUOTA_DAY_LENGTH
 
         # Too early in the day: extrapolation would be wildly noisy, so just
         # report the raw count instead of a meaningless projection.

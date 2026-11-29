@@ -27,7 +27,7 @@ from .const import (
     C2C_SUBSCRIBE_SPACING,
     C2C_UNAVAILABLE_STATUS,
     DOMAIN,
-    ISSUE_C2C_UNAVAILABLE,
+    LEGACY_ISSUE_C2C_UNAVAILABLE,
     WEBHOOK_ID,
 )
 from .coordinator import X8000Coordinator
@@ -100,8 +100,6 @@ async def _async_subscribe_c2c_plants(api, coordinator, plant_ids, webhook_url, 
             status = response.get("status_code")
             if status in (200, 201, 409):
                 was_failing = coordinator.c2c_failures.pop(plant_id, None)
-                # Push works for the account: the repair issue no longer applies.
-                _set_c2c_issue(coordinator, False)
                 _LOGGER.info(
                     "C2C subscription %s for %s%s",
                     "already active (409)" if status == 409 else "registered",
@@ -135,41 +133,21 @@ async def _async_subscribe_c2c_plants(api, coordinator, plant_ids, webhook_url, 
 _C2C_UNAVAILABLE = f"HTTP {C2C_UNAVAILABLE_STATUS}"
 
 
-def _c2c_issue_id(entry: ConfigEntry) -> str:
-    """Repair-issue id of 'C2C not available': one per config entry."""
-    return f"{ISSUE_C2C_UNAVAILABLE}_{entry.entry_id}"
+def _delete_legacy_c2c_issue(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete the 'C2C not available' repair issue left by 1.5.18-1.5.19.
 
-
-def _set_c2c_issue(coordinator, active: bool) -> None:
-    """Create or delete the 'C2C not available' repair issue, on transitions only.
-
-    Always shown (not gated by notify_errors). The issue is persistent: after a
-    restart it stays until a subscription succeeds, which is tried at every
-    setup. ``coordinator.c2c_issue_active`` remembers the last state set in
-    this run, so the registry is touched only when it changes.
+    Those versions created it with ``is_persistent=True``, so it survives in
+    Home Assistant's issue registry after the code creating it is gone (1.5.20:
+    the 404 is on Legrand's side and the user cannot fix it; the one-time
+    WARNING stays). Deleting an issue that does not exist is a no-op
+    (homeassistant/helpers/issue_registry.py, async_delete_issue), so this runs
+    at every setup. It can go once no install upgrades from 1.5.18-1.5.19
+    (e.g. two minor releases after 1.5.20), together with
+    LEGACY_ISSUE_C2C_UNAVAILABLE.
     """
-    if active == coordinator.c2c_issue_active:
-        return
-    entry = coordinator.entry
-    if active:
-        ir.async_create_issue(
-            coordinator.hass,
-            DOMAIN,
-            _c2c_issue_id(entry),
-            is_fixable=False,
-            is_persistent=True,
-            severity=ir.IssueSeverity.WARNING,
-            translation_key=ISSUE_C2C_UNAVAILABLE,
-            translation_placeholders={
-                "retry": str(timedelta(seconds=C2C_SLOW_RETRY)),
-            },
-            config_entry_id=entry.entry_id,
-        )
-    else:
-        # From None (first success of this run) too: a persistent issue from a
-        # previous run may still be in the registry.
-        ir.async_delete_issue(coordinator.hass, DOMAIN, _c2c_issue_id(entry))
-    coordinator.c2c_issue_active = active
+    ir.async_delete_issue(
+        hass, DOMAIN, f"{LEGACY_ISSUE_C2C_UNAVAILABLE}_{entry.entry_id}"
+    )
 
 
 def _c2c_unavailable(coordinator, pending) -> bool:
@@ -208,7 +186,6 @@ def _schedule_c2c_retry(
             _C2C_UNAVAILABLE,
             timedelta(seconds=C2C_SLOW_RETRY),
         )
-        _set_c2c_issue(coordinator, True)
         attempt = len(C2C_RETRY_DELAYS)
     elif attempt == len(C2C_RETRY_DELAYS) and not deferred:
         _LOGGER.warning(
@@ -318,9 +295,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator.c2c_failures = {}
     # Set at the start of unload; stops any C2C retry from re-arming.
     coordinator.c2c_unloading = False
-    # Last state of the 'C2C not available' repair issue in this run (None =
-    # not set yet; see _set_c2c_issue).
-    coordinator.c2c_issue_active = None
+    # Cleanup of the repair issue left by 1.5.18-1.5.19; a no-op once it is
+    # gone (see the helper).
+    _delete_legacy_c2c_issue(hass, entry)
 
     # 5. Register Webhook Handler (Home Assistant Side)
     # This is local, so we can do it even if banned.
@@ -432,8 +409,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         hass.data[DOMAIN].pop(entry.entry_id)
         # Notifications are in memory and their transition state restarts
-        # empty on reload, so dismiss them now. The repair issue stays: it is
-        # persistent and re-checked by the next subscription.
+        # empty on reload, so dismiss them now.
         if coordinator is not None:
             coordinator.dismiss_notifications()
     # Belt and braces: cancel again anything armed during the awaits above.

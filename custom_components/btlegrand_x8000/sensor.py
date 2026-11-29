@@ -748,9 +748,9 @@ class X8000PollingTierSensor(CoordinatorEntity, SensorEntity):
 
 class X8000ProjectedCallsSensor(CoordinatorEntity, SensorEntity):
     """
-    Diagnostic sensor projecting total API calls by midnight.
+    Diagnostic sensor projecting total API calls by the quota reset (00:00 UTC).
 
-    Extrapolates today's usage over the elapsed fraction of the day. Compared to
+    Extrapolates the quota day's usage over its elapsed fraction. Compared to
     the Daily API Quota it answers the core question: are we on track to stay
     within budget? A value above the quota means the current pace is too fast.
     """
