@@ -195,7 +195,7 @@ def _schedule_c2c_retry(
     line is DEBUG, since it repeats every delay for the whole Cool Down.
     When every pending plant was refused with C2C_UNAVAILABLE_STATUS, the C2C
     service is off for the account: one WARNING and straight to slow mode,
-    since fast retries cannot fix it and their 4xx feed the Front Door block.
+    since fast retries cannot fix an unavailable service and only waste calls.
     Both WARNINGs are transition-only: the first needs attempt < len (a deferral
     keeps attempt >= len), the second is skipped while ``deferred``.
     """

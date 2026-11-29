@@ -37,7 +37,8 @@ Coordinator data shape (flat): `{ topology_id: <chronothermostat dict>, ... }`.
 | `manifest.json` | 12 | domain `btlegrand_x8000`, cloud_polling, `webhook` dependency, `integration_type: hub` |
 | `const.py` | 179 | DOMAIN, endpoints, `CONF_*` option keys, defaults, tuning bounds, derived tier policy |
 | `__init__.py` | 445 | setup/unload, C2C subscription (+ background retry on transient failure, repair issue while unavailable), webhook registration |
-| `auth.py` | 230 | OAuth code exchange + token refresh (shared aiohttp session) |
+| `cloud_session.py` | 54 | `async_get_cloud_session` — the one cookie-less aiohttp session for every Legrand cloud call |
+| `auth.py` | 230 | OAuth code exchange + token refresh (cookie-less cloud session) |
 | `api.py` | 872 | `X8000Api` — HTTP, rate-limit/401 handling, usage Store |
 | `coordinator.py` | 945 | `X8000Coordinator` — adaptive polling, cool-down, webhook merge, UI notifications, command errors |
 | `webhook.py` | 99 | `X8000WebhookHandler` — validates push, fans out to coordinators |
@@ -137,9 +138,22 @@ switch, button.
   subscriptions (the subscription is intentionally left in place so a reinstall
   reuses it — see §6).
 
-## 5. auth.py (`auth.py`)
+## 5. HTTP session (`cloud_session.py`) and auth.py (`auth.py`)
 
-- `exchange_code_for_tokens`, `refresh_access_token` (retry/backoff, shared
+- `async_get_cloud_session(hass)` is the single source of the HTTP session for
+  the Legrand cloud: `api.py` (`X8000Api._session`) and `auth.py`
+  (`_request_token`) both take it, never `async_get_clientsession`. Built with
+  `async_create_clientsession(hass, auto_cleanup=False,
+  cookie_jar=aiohttp.DummyCookieJar())` — HA's connector, TLS context and
+  User-Agent, but no cookies stored or sent. Why: Legrand sets `dtCookie` and
+  `My_prod_session` on every response, and when aiohttp sends them back the
+  Azure Front Door answers 403 "Request blocked" (root cause found 29-11; HA's
+  shared session kept them for the whole process). One session per HA
+  instance, cached in `hass.data[DATA_CLOUD_SESSION]`, created on first use
+  (config flow or entry setup) and detached on `EVENT_HOMEASSISTANT_CLOSE`;
+  `auto_cleanup=False` because HA's cleanup would detach it on the unload of
+  whichever entry created it while other entries still use it.
+- `exchange_code_for_tokens`, `refresh_access_token` (retry/backoff, cloud
   session), with typed errors: `TokenInvalidGrantError` (permanent, drives
   reauth) vs `TokenTransientError` (retriable). Refresh-token fallback preserved.
 
@@ -157,7 +171,8 @@ switch, button.
   request**, then one retry; a second 401 raises `AuthBrokenError`
   (re-authentication). 429 → `RateLimitError`; 403 with the Front Door
   "Request blocked" body (`is_front_door_block`) → `FrontDoorBlockedError`
-  (subclass of `RateLimitError`, counted as a rate limit, no retry); 5xx →
+  (subclass of `RateLimitError`, counted as a rate limit, no retry — defensive:
+  its cause, cookies sent back, is removed by the cloud session, §5); 5xx →
   retry. The double-checked lock compares against a `sent_token` snapshot.
 - `_async_request(client_error_level=…)` — log level for an expected 4xx
   (default ERROR); `set_subscribe_c2c_notifications` passes DEBUG because the

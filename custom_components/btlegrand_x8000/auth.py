@@ -12,9 +12,9 @@ from typing import Any
 
 import aiohttp
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
 
+from .cloud_session import async_get_cloud_session
 from .const import AUTH_REQ_ENDPOINT, DEFAULT_AUTH_BASE_URL
 
 _LOGGER = logging.getLogger(__name__)
@@ -64,7 +64,7 @@ async def _request_token(
     logged as such — the caller does not need a broad ``except`` around this.
     """
     token_url = f"{DEFAULT_AUTH_BASE_URL}{AUTH_REQ_ENDPOINT}"
-    session = async_get_clientsession(hass)
+    session = async_get_cloud_session(hass)
     _LOGGER.debug("%s: requesting token from %s", ctx, token_url)
 
     for attempt in range(MAX_RETRIES + 1):

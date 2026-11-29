@@ -3,6 +3,20 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [1.5.19] - 2026-11-29
+
+### Fixed
+- **Front Door 403 "Request blocked" removed at its root.** The Legrand cloud
+  sets the cookies `dtCookie` and `My_prod_session` on every response; Home
+  Assistant's shared HTTP session stored them for the whole HA process and
+  sent them back, and the Azure Front Door answered 403 "Request blocked"
+  from the second call on (it survived integration reloads; only a restart
+  gave one good call). Every call to the Legrand cloud (API and auth host,
+  config flow included) now goes through one integration-owned session
+  (`cloud_session.py`) that never stores or sends cookies. The 403 →
+  `FrontDoorBlockedError` → Cool Down handling of 1.5.15 stays as a defensive
+  net; the block was not a rate limit, as 1.5.15 assumed.
+
 ## [1.5.18] - 2026-11-29
 
 ### Added

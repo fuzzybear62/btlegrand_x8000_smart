@@ -11,7 +11,6 @@ from urllib.parse import urlparse, urlsplit, urlunsplit
 
 import aiohttp
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -20,6 +19,7 @@ from .auth import (
     TokenTransientError,
     refresh_access_token,
 )
+from .cloud_session import async_get_cloud_session
 from .const import (
     DEFAULT_API_BASE_URL,
     PLANTS,
@@ -121,10 +121,12 @@ def _log_path(url: str) -> str:
 
 
 def is_front_door_block(status: int, message: str) -> bool:
-    """True for the Azure Front Door rate block: HTTP 403 "Request blocked".
+    """True for the Azure Front Door block: HTTP 403 "Request blocked".
 
-    Other 403s (e.g. a subscription key without access) are real client
-    errors and keep their own handling.
+    Caused by Legrand cookies sent back (see cloud_session.py); kept as a
+    defensive check now that the session sends none. Other 403s (e.g. a
+    subscription key without access) are real client errors and keep their
+    own handling.
     """
     return status == 403 and message.strip().lower() == FRONT_DOOR_BLOCK_MESSAGE
 
@@ -202,8 +204,9 @@ class RateLimitError(X8000ApiError):
 class FrontDoorBlockedError(RateLimitError):
     """The Azure Front Door in front of the API answered 403 "Request blocked".
 
-    Measured 28-11: it follows bursts of calls after 4xx answers and, for a
-    while, blocks every call of the account, GETs included. Handled exactly
+    Root cause found 29-11: not a rate limit but the Legrand cookies
+    (``dtCookie``, ``My_prod_session``) sent back by aiohttp; the cookie-less
+    session of cloud_session.py removes it. Kept as defensive handling, exactly
     like a 429: no retry at any layer, the coordinator enters Cool Down.
     """
 
@@ -320,8 +323,9 @@ class X8000Api:
         # by the first update cycle.
         self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
 
-        # Use Home Assistant's shared session
-        self._session = async_get_clientsession(hass)
+        # Cookie-less session shared with auth.py: HA's shared session sends
+        # Legrand's cookies back, which triggers the Front Door 403 block.
+        self._session = async_get_cloud_session(hass)
 
         # Failure last logged per call kind (see _call_kind): the HTTP status or
         # the network-error class name. Same failure again -> DEBUG; a new one
@@ -631,14 +635,15 @@ class X8000Api:
                             self.api_other_fail_count += 1
                             raise GatewayOfflineError(f"HTTP 404: {content}", status=status_code)
                         message, ref = _error_detail(content)
-                        # CASE 5a: Front Door rate block (403 "Request blocked") ->
-                        # same as 429: no retry, the caller enters Cool Down.
+                        # CASE 5a: Front Door block (403 "Request blocked"; cause:
+                        # cookies, see cloud_session.py) -> defensive, same as
+                        # 429: no retry, the caller enters Cool Down.
                         if is_front_door_block(status_code, message):
                             self.api_rate_limit_count += 1
                             self._note_failure(
                                 kind, status_code, logging.ERROR,
                                 "Legrand cloud blocked %s: HTTP 403 %s (ref %s). "
-                                "Treated as a rate limit, no retries.",
+                                "Handled as a rate limit (Cool Down), no retries.",
                                 kind, message, ref or "-",
                             )
                             raise FrontDoorBlockedError(
