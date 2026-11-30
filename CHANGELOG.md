@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.6.0] - 2026-11-30
 
 ### Breaking
 - The *Smart Energy Saving* switch is replaced by the *Smart Energy Saving*
