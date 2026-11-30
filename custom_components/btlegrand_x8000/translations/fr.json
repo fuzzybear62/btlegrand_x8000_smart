@@ -59,8 +59,7 @@
           "cool_down_interval": "Période de pause/Cool Down (minutes)",
           "webhook_debounce": "Anti-rebond Webhook (secondes)",
           "notify_errors": "Activer les notifications d'erreur",
-          "btlg_api_daily_quota": "Quota d'API quotidien",
-          "smart_polling_enabled": "Économie d'énergie intelligente (Adaptatif)"
+          "btlg_api_daily_quota": "Quota d'API quotidien"
         },
         "description": "Configurez les paramètres avancés pour la stabilité de l'API et la gestion des quotas.",
         "title": "Options Bticino Smarther"
@@ -188,6 +187,30 @@
     },
     "unknown_option": {
       "message": "Commande pour {device} non envoyée : option inconnue {option}."
+    }
+  },
+  "entity": {
+    "select": {
+      "polling_algorithm": {
+        "state": {
+          "off": "Désactivé",
+          "tiered": "Par paliers (adaptatif)",
+          "paced": "Cadencé (constant)",
+          "auto": "Automatique"
+        }
+      }
+    },
+    "sensor": {
+      "polling_tier": {
+        "state": {
+          "disabled": "Désactivé",
+          "normal": "Normal",
+          "economy": "Économie",
+          "survival": "Survie",
+          "paced": "Cadencé",
+          "frozen": "Gelé"
+        }
+      }
     }
   }
 }

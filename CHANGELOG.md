@@ -3,6 +3,39 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Breaking
+- The *Smart Energy Saving* switch is replaced by the *Smart Energy Saving*
+  select (Off / Tiered / Paced / Auto). The migration keeps your setting
+  (switch off → *Off*, on → *Tiered*) and removes the old switch entity, so
+  automations and dashboards using `switch.*smart_energy_saving` must move to
+  the select, `select.*smart_energy_saving` (same name, new domain).
+
+### Added
+- **Smart Energy Saving** select on the *BtLegrand Service* device (*Off*
+  polls every zone at the Update Interval, as the old switch turned off):
+  - *Tiered (adaptive)* — the default, unchanged: base interval with the
+    Economy / Survival / Frozen tiers.
+  - *Paced (constant)* — spreads the remaining daily budget evenly to the
+    00:00 UTC reset: tick = max(Update Interval, weight × time left / budget),
+    with the current active/passive mix and the scheduled C2C slow retries
+    reserved. No Economy / Survival; the Frozen floor is kept.
+  - *Auto* — picks Paced or Tiered each quota day from yesterday's demand at
+    base (±5% band), and switches Tiered → Paced inside the day when the
+    projection exceeds the quota by 10%. The choice survives restarts.
+- *Polling Tier* gains the `paced` state and the attributes `algorithm`,
+  `algorithm_option`, `yesterday_base_demand` and, in Auto, `auto_reason`;
+  its states are translated.
+- Host tests for the pure polling decisions (`tests/`, plain pytest).
+
+### Changed
+- Config entry version 1.2: the `smart_polling_enabled` option becomes
+  `polling_algorithm` (`off` when it was false, `tiered` otherwise). The usage store moves to version 1.2 (adds the
+  demand at base and the auto state; old data is kept).
+- *Update Interval* is the base interval for Tiered and the fastest tick
+  allowed for Paced.
+
 ## [1.5.21] - 2026-11-29
 
 ### Changed

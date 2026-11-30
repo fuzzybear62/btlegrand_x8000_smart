@@ -24,7 +24,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
+from .const import ALGORITHM_AUTO, DOMAIN, TIER_STATES
 from .coordinator import X8000Coordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -694,16 +694,19 @@ class X8000PollingTierSensor(CoordinatorEntity, SensorEntity):
     """
     Diagnostic sensor exposing the current smart-polling throttling tier.
 
-    Values: disabled / normal / economy / survival / frozen. Together with the
-    enforced intervals (in the attributes) it makes the adaptive behaviour
-    observable, so its real effectiveness can be measured rather than guessed.
+    Values: disabled / normal / economy / survival / paced / frozen ("paced"
+    while the Paced algorithm sets the tick). Together with the enforced
+    intervals and the algorithm in use (in the attributes) it makes the
+    behaviour observable, so its real effectiveness can be measured rather
+    than guessed.
     """
 
     _attr_icon = "mdi:speedometer"
     _attr_name = "Polling Tier"
+    _attr_translation_key = "polling_tier"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_device_class = SensorDeviceClass.ENUM
-    _attr_options = ["disabled", "normal", "economy", "survival", "frozen"]
+    _attr_options = TIER_STATES
     _attr_has_entity_name = True
 
     def __init__(self, coordinator: X8000Coordinator):
@@ -733,15 +736,28 @@ class X8000PollingTierSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
-        """Expose the intervals actually enforced this cycle."""
-        active = getattr(self.coordinator, "current_interval_active", None)
-        passive = getattr(self.coordinator, "current_interval_passive", None)
-        return {
+        """Expose the intervals enforced this cycle and the polling algorithm.
+
+        algorithm: the one in use (tiered / paced; None while smart polling is
+        off); algorithm_option: the user's choice; auto_reason: why auto chose
+        (only in auto); yesterday_base_demand: auto's input, rounded.
+        """
+        coordinator = self.coordinator
+        active = getattr(coordinator, "current_interval_active", None)
+        passive = getattr(coordinator, "current_interval_passive", None)
+        yesterday = coordinator.yesterday_base_demand
+        attributes = {
             "active_interval_min": active.total_seconds() / 60 if active else None,
             "passive_interval_min": passive.total_seconds() / 60 if passive else None,
-            "passive_multiplier": getattr(self.coordinator, "passive_multiplier", None),
-            "remaining_calls": self.coordinator.daily_api_quota - self.coordinator.api.call_count,
+            "passive_multiplier": getattr(coordinator, "passive_multiplier", None),
+            "remaining_calls": coordinator.daily_api_quota - coordinator.api.call_count,
+            "algorithm": coordinator.active_algorithm,
+            "algorithm_option": coordinator.polling_algorithm,
+            "yesterday_base_demand": round(yesterday) if yesterday is not None else None,
         }
+        if coordinator.polling_algorithm == ALGORITHM_AUTO:
+            attributes["auto_reason"] = coordinator.auto_reason
+        return attributes
 
     @callback
     def _async_handle_any_update(self) -> None:

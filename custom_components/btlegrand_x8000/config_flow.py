@@ -45,6 +45,11 @@ def _plant_names(plants_list: list) -> dict[str, str]:
 class X8000ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Bticino ConfigFlow."""
 
+    # 1.2: the Smart Energy Saving switch becomes the polling_algorithm select
+    # option (rewritten by async_migrate_entry).
+    VERSION = 1
+    MINOR_VERSION = 2
+
     def __init__(self) -> None:
         """Init."""
         self.data: dict[str, Any] = {}

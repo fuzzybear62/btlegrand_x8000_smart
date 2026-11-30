@@ -144,15 +144,15 @@ the running coordinator and persist to the config entry) — no reload needed.
 
 | Option | Entity type | Default | Range | Description |
 | --- | --- | --- | --- | --- |
-| **Update Interval** | Number | `15 min` | 1–120 min | Base polling interval for *active* devices. Lower = more responsive, more calls. |
+| **Update Interval** | Number | `15 min` | 1–120 min | Base polling interval for *active* devices (Tiered), or the fastest tick allowed (Paced). Lower = more responsive, more calls. |
 | **Passive Zone Multiplier** | Number | `4 ×` | 1–12 | How much slower *passive* (Off / anti-frost) zones are polled vs active ones. `1` treats them like active zones; higher = fewer calls on dormant zones. |
-| **Smart Energy Saving** | Switch | `ON` | — | Enables adaptive per-device scheduling (passive devices polled less often) and the budget safety net. |
+| **Smart Energy Saving** | Select | `Tiered (adaptive)` | Off / Tiered / Paced / Auto | *Off* polls every device at the fixed Update Interval. The other options enable adaptive per-device scheduling (passive devices polled less often) and choose how the budget is spent: tiers that slow down only when the budget runs low, a constant pace that spreads the budget over the day, or an automatic choice. See [Polling algorithm](#3-polling-algorithm-tiered--paced--auto). |
 | **Daily API Quota** | Number | `500` | 100–10000 | Your Legrand account's daily call limit. Drives the budget safety net. (Starter Kit default is 500.) |
 | **Cool Down Interval** | Number | `60 min` | 15–180 min | Pause duration after a rate-limit / auth failure before the next attempt. |
 | **Notify Errors** | Switch | `ON` | — | Raise persistent notifications for Cool Down, offline gateways, persistent API errors and an exhausted daily budget. |
 | **Webhook Debounce** | Number | `1.0 s` | 0.5–5.0 s | Coalescing window for rapid webhook bursts (e.g. sliding the device's touch bar). |
 
-> **Rule of thumb.** *Fewer calls:* raise **Update Interval** and/or **Passive Zone Multiplier**, or lower **Daily API Quota** (throttling engages sooner). *More responsive:* lower both. `Smart Energy Saving = OFF` ignores both axes and polls every device at the fixed **Update Interval**.
+> **Rule of thumb.** *Fewer calls:* raise **Update Interval** and/or **Passive Zone Multiplier**, or lower **Daily API Quota** (throttling engages sooner). *More responsive:* lower both. `Smart Energy Saving = Off` ignores both axes and polls every device at the fixed **Update Interval**.
 
 #### Parameter reference (in depth)
 
@@ -181,13 +181,23 @@ cadence. Effective passive interval = `Update Interval × this`.
 > them from the app and want them tracked tightly); set it to `12` for a summer-idle
 > radiator you almost never touch (`15 × 12 = 180 min`, ~8 calls/day).
 
-**Smart Energy Saving** — `switch`, default **ON**.
-The master switch for *both* adaptive axes: per-device active/passive classification
-**and** the budget safety net. Turn it **off** and every selected thermostat is polled
-uniformly at the flat **Update Interval**, ignoring mode and ignoring remaining quota.
-> *Example.* 5 thermostats, 3 of them Off. *On:* 2 active @15 min + 3 passive @60 min
+**Smart Energy Saving** — `select`, default **Tiered (adaptive)**; options *Off* /
+*Tiered (adaptive)* / *Paced (constant)* / *Auto*. It replaces the on/off switch of
+earlier versions. Any option but *Off* enables *both* adaptive axes: per-device
+active/passive classification **and** the budget safety net. Choose **Off** and every
+selected thermostat is polled uniformly at the flat **Update Interval**, ignoring mode
+and ignoring remaining quota.
+> *Example.* 5 thermostats, 3 of them Off. *Tiered:* 2 active @15 min + 3 passive @60 min
 > ≈ `2×96 + 3×24 = 264` calls/day. *Off:* all 5 @15 min ≈ `5×96 = 480` calls/day — and
-> no throttle to stop it overrunning a 500 quota. Leave it on unless you are debugging.
+> no throttle to stop it overrunning a 500 quota. Avoid *Off* unless you are debugging.
+
+The other options choose how the budget is spent. *Tiered* polls at the Update Interval and slows down only when
+the budget runs low (the tiers below). *Paced* spreads the remaining budget evenly to
+the 00:00 UTC reset, never faster than the Update Interval. *Auto* picks one of the
+two each quota day. Details in [Polling algorithm](#3-polling-algorithm-tiered--paced--auto).
+> *Example.* Tiered fits a setup whose usual day stays under the quota: full speed
+> all day. Paced fits a setup that would overshoot it every day: a slightly slower
+> but steady cadence instead of full speed in the morning and Survival in the evening.
 
 **Daily API Quota** — `number`, default **500**, range **100–10000**.
 Your Legrand account's real daily call ceiling — **not** a limit the integration
@@ -307,7 +317,7 @@ A fuller `file:line` map lives in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ### 1. Smart polling (state-aware scheduling)
 
-When **Smart Energy Saving** is on, the coordinator classifies each device every
+When **Smart Energy Saving** is not *Off*, the coordinator classifies each device every
 cycle instead of polling them uniformly:
 
 - **Active devices** — in `Manual`, `Boost`, or `Automatic` mode. Polled at the base
@@ -360,7 +370,38 @@ budget *and* on track to overshoot it.
 Entering *Economy* logs at `INFO`; entering *Survival* and *Frozen* log at `WARNING`.
 The live state is exposed by the **Polling Tier** diagnostic sensor.
 
-### 3. Fail-fast & cool-down
+### 3. Polling algorithm (tiered / paced / auto)
+
+The **Smart Energy Saving** select chooses how the budget is spent (default *Tiered*,
+which is the behaviour described above; *Off* disables the adaptive polling).
+
+- **Tiered (adaptive)** — the base Update Interval with the Economy / Survival /
+  Frozen tiers of the budget safety net.
+- **Paced (constant)** — every cycle the tick is recomputed so the remaining budget
+  lasts until the 00:00 UTC reset:
+  `I = max(base, W × T / B)`, where `T` is the time left to 00:00 UTC,
+  `W = active zones + passive zones / M` (the current mode mix) and
+  `B = quota − calls used − scheduled C2C slow retries left today`. Passive zones are
+  read every `M`-th tick. There are no Economy / Survival tiers: a command or a
+  retry raises `I` a little for the rest of the day. The Frozen floor is the same as
+  Tiered's (and `B ≤ 0` freezes too). The tick is never shorter than the Update
+  Interval, so on a light day Paced polls exactly like Tiered's Normal tier.
+- **Auto** — decides at the start of each quota day from *yesterday's demand at
+  base*: the calls yesterday would have cost polling every zone at the Update
+  Interval, plus every other call (commands, C2C, token). Paced when that demand
+  was at least `quota × 1.05`, Tiered when at most `quota × 0.95`, otherwise the
+  previous day's choice (the band avoids flip-flopping). With no history (first
+  day, or Home Assistant off across a whole day) it starts with Tiered. Inside the
+  day it switches Tiered → Paced once **Projected Daily Calls** exceeds
+  `quota × 1.10` (after the first hour or so, when the projection means something);
+  it goes back to Tiered only at the next 00:00 UTC. The choice survives restarts.
+
+*Example @ defaults (quota 500, base 15 min).* 6 active zones all day:
+`6 × 1440 / 500 ≈ 17.3 min` per tick with Paced, steady until midnight; Tiered
+would poll at 15 min until late afternoon, then slow down to 30 and 60 min.
+5 zones: `5 × 1440 / 500 = 14.4` → the base 15 min wins, same as Tiered.
+
+### 4. Fail-fast & cool-down
 
 The Legrand API punishes hammering, so failures short-circuit the cycle:
 
@@ -387,7 +428,7 @@ treated as a dead account:
   and mints fresh tokens in place, preserving your external URL, device selection,
   and history. The **Force Token Refresh** button also works while auth is broken.
 
-### 4. Webhook subscriptions (removal & reinstall)
+### 5. Webhook subscriptions (removal & reinstall)
 
 To receive instant push updates, the integration registers a **C2C subscription** on
 the Legrand cloud pointing at your Home Assistant webhook URL.
@@ -442,11 +483,11 @@ Under the singleton *"BtLegrand Service"* device:
 | **Webhook Debounce** | `number` | Push coalescing window. |
 | **Daily API Quota** | `number` | Account limit for the budget net. |
 | **Notify Errors** | `switch` | Persistent notifications on Cool Down, offline gateway, API errors, frozen budget. |
-| **Smart Energy Saving** | `switch` | Adaptive scheduling on/off. |
+| **Smart Energy Saving** | `select` | Off / Tiered (adaptive) / Paced (constant) / Auto. |
 | **Force Token Refresh** | `button` | Manually renews the OAuth token (works even when auth is broken). |
 | **API Call Count (global)** | `sensor` | Diagnostic: total calls this quota day (resets at 00:00 UTC). |
 | **Smart Polling Skips** | `sensor` | Diagnostic: polls avoided by the optimizer. |
-| **Polling Tier** | `sensor` | Diagnostic: current throttle tier (disabled/normal/economy/survival/frozen) + enforced intervals in attributes. |
+| **Polling Tier** | `sensor` | Diagnostic: current throttle tier (disabled/normal/economy/survival/paced/frozen) + enforced intervals and the polling algorithm in attributes. |
 | **Projected Daily Calls** | `sensor` | Diagnostic: calls we are on track to make by the 00:00 UTC reset; compare to the quota. |
 | **Token Expiry** | `sensor` | Diagnostic (timestamp): when the current OAuth access token expires; `proactive_refresh_count` attribute counts pre-emptive renewals. |
 | **Authentication Problem** | `binary_sensor` | Diagnostic (problem): **on** only when auth is *permanently* broken and reauth is required — a transient blip does not trip it. |
@@ -493,12 +534,17 @@ buckets by your local day, so when your time zone is not UTC each chart day mixe
 two quota days; the total over several days still agrees.
 > *Example.* 3 passive zones on the default 4× each skip 3 of every 4 cycles, so over
 > a day this climbs by a few hundred. If it's stuck near `0`, either all zones are
-> active or **Smart Energy Saving** is off — you're paying full price.
+> active or **Smart Energy Saving** is *Off* — you're paying full price.
 
 **Polling Tier** — `sensor` (enum), states `disabled` / `normal` / `economy` /
-`survival` / `frozen`. The throttle state *this cycle*. Attributes expose the exact
-cadence being enforced so the behaviour is observable, not guessed:
-`active_interval_min`, `passive_interval_min`, `passive_multiplier`, `remaining_calls`.
+`survival` / `paced` / `frozen`. The throttle state *this cycle* (`paced` while the
+Paced algorithm sets the tick). Attributes expose the exact cadence being enforced so
+the behaviour is observable, not guessed:
+`active_interval_min`, `passive_interval_min`, `passive_multiplier`, `remaining_calls`,
+`algorithm` (the one in use: `tiered` / `paced`, empty while Smart Energy Saving is
+*Off*), `algorithm_option` (your choice: `off` / `tiered` / `paced` / `auto`),
+`yesterday_base_demand` (Auto's input) and, in Auto only, `auto_reason` (why it chose,
+e.g. `day_start_paced: yesterday 612 >= 525`).
 > *Example.* `normal` with `active_interval_min: 15, passive_interval_min: 60` is the
 > healthy resting state. Seeing `economy` (`active 30 / passive 120`) mid-afternoon
 > means budget dropped under 20% *and* your pace was projected to overshoot. `frozen`
@@ -647,7 +693,7 @@ deleting the storage folder resets it. The budget safety net adapts to the new
 If you hit `429`, you have exceeded your account's daily limit:
 
 1. Check whether other apps/integrations share the same Legrand account.
-2. Ensure **Smart Energy Saving** is on.
+2. Ensure **Smart Energy Saving** is not *Off*.
 3. Increase the **Update Interval** (e.g. 20–30 min).
 4. Confirm the **Daily API Quota** matches your actual account limit so the budget
    net throttles correctly.

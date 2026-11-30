@@ -59,8 +59,7 @@
           "cool_down_interval": "Periodo de Enfriamiento/Cool Down (minutos)",
           "webhook_debounce": "Antirrebote de Webhook (segundos)",
           "notify_errors": "Habilitar Notificaciones de Error",
-          "btlg_api_daily_quota": "Cuota Diaria de API",
-          "smart_polling_enabled": "Ahorro de Energía Inteligente (Adaptativo)"
+          "btlg_api_daily_quota": "Cuota Diaria de API"
         },
         "description": "Configure parámetros avanzados para la estabilidad de la API y gestión de cuotas.",
         "title": "Opciones de Bticino Smarther"
@@ -188,6 +187,30 @@
     },
     "unknown_option": {
       "message": "Comando para {device} no enviado: opción desconocida {option}."
+    }
+  },
+  "entity": {
+    "select": {
+      "polling_algorithm": {
+        "state": {
+          "off": "Desactivado",
+          "tiered": "Por niveles (adaptativo)",
+          "paced": "Regular (constante)",
+          "auto": "Automático"
+        }
+      }
+    },
+    "sensor": {
+      "polling_tier": {
+        "state": {
+          "disabled": "Desactivado",
+          "normal": "Normal",
+          "economy": "Ahorro",
+          "survival": "Supervivencia",
+          "paced": "Regular",
+          "frozen": "Congelado"
+        }
+      }
     }
   }
 }

@@ -43,15 +43,11 @@ from .const import (
     DEFAULT_NOTIFY_ERRORS,
     CONF_BTLG_DAILY_QUOTA,
     DEFAULT_BTLG_DAILY_QUOTA,
-    CONF_SMART_POLLING,
-    DEFAULT_SMART_POLLING,
     CONF_PASSIVE_MULTIPLIER,
     DEFAULT_PASSIVE_MULTIPLIER,
     # Adaptive API-budget throttling tiers (all derived from the two user knobs)
     ECONOMY_BUDGET_FRACTION,
     SURVIVAL_BUDGET_FRACTION,
-    FROZEN_BUDGET_FRACTION,
-    FROZEN_BUDGET_MIN,
     ECONOMY_INTERVAL_FACTOR,
     SURVIVAL_INTERVAL_FACTOR,
     TIER_OFF,
@@ -60,6 +56,15 @@ from .const import (
     TIER_SURVIVAL,
     TIER_FROZEN,
     PROJECTION_MIN_DAY_FRACTION,
+    # Smart Energy Saving select (off / tiered / paced / auto)
+    CONF_POLLING_ALGORITHM,
+    DEFAULT_POLLING_ALGORITHM,
+    ALGORITHM_OFF,
+    ALGORITHM_TIERED,
+    ALGORITHM_PACED,
+    ALGORITHM_AUTO,
+    TIER_PACED,
+    C2C_SLOW_RETRY,
     # Problems shown in the UI (persistent notifications)
     NOTIFICATION_ID_COOL_DOWN,
     NOTIFICATION_ID_GATEWAY_OFFLINE,
@@ -71,6 +76,18 @@ from .const import (
     NOTIFICATION_API_ERROR,
     NOTIFICATION_BUDGET_FROZEN,
     NOTIFICATION_SOURCE_C2C,
+)
+
+from .polling import (
+    auto_day_start,
+    auto_in_day_switch,
+    base_demand,
+    frozen_threshold,
+    is_due,
+    is_passive_mode,
+    known_c2c_calls,
+    paced_interval,
+    read_weight,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -134,15 +151,17 @@ class X8000Coordinator(DataUpdateCoordinator):
         # This enables the 'Daily API Quota' number entity to work.
         self.daily_api_quota = entry.options.get(CONF_BTLG_DAILY_QUOTA, DEFAULT_BTLG_DAILY_QUOTA)
 
-        # 6. Smart Energy Saving (Optimized Polling)
-        # Default: True (ON)
-        self.smart_polling_enabled = entry.options.get(CONF_SMART_POLLING, DEFAULT_SMART_POLLING)
-
-        # 7. Passive Zone Multiplier (Smart Scheduling)
+        # 6. Passive Zone Multiplier (Smart Scheduling)
         # OFF / antifrost zones are polled this many times slower than active ones.
         # Read from Options, fallback to Default (4x).
         self.passive_multiplier = entry.options.get(
             CONF_PASSIVE_MULTIPLIER, DEFAULT_PASSIVE_MULTIPLIER
+        )
+
+        # 7. Smart Energy Saving: polling algorithm (off / tiered / paced /
+        # auto). The only stored setting; smart_polling_enabled derives from it.
+        self.polling_algorithm = entry.options.get(
+            CONF_POLLING_ALGORITHM, DEFAULT_POLLING_ALGORITHM
         )
 
         # ---------------------------------------------------------------
@@ -196,6 +215,190 @@ class X8000Coordinator(DataUpdateCoordinator):
         # in a "Ban" state without guessing based on interval times.
         self.in_cool_down = False
 
+        # Algorithm in use this cycle (tiered / paced), None while smart
+        # polling is off. Set at the start of every cycle.
+        self.active_algorithm: str | None = (
+            ALGORITHM_TIERED if self.smart_polling_enabled else None
+        )
+        # Paced tick of the last cycle: restored on Cool Down recovery.
+        self._paced_interval: timedelta = self.normal_interval
+        # Start of the previous cycle, for the demand accumulator.
+        self._last_cycle_time = None
+        # Scheduled C2C slow retry: (next attempt UTC, failing plants), or None.
+        # Kept by __init__._schedule_c2c_retry; the paced budget counts it.
+        self.c2c_slow_retry_plan: tuple[Any, int] | None = None
+
+    @property
+    def smart_polling_enabled(self) -> bool:
+        """True unless Smart Energy Saving is off (derived, never stored: ENG-01)."""
+        return self.polling_algorithm != ALGORITHM_OFF
+
+    @property
+    def yesterday_base_demand(self) -> float | None:
+        """Demand at base of the previous quota day (auto's input), or None."""
+        return self.api.yesterday_base_demand
+
+    @property
+    def auto_reason(self) -> str | None:
+        """Code and figures of the auto decision of the day; None unless auto."""
+        if self.polling_algorithm != ALGORITHM_AUTO:
+            return None
+        return self.api.auto_state.get("reason")
+
+    def _zone_counts(self) -> tuple[int, int]:
+        """Return (active, passive) zones from the last known modes.
+
+        A zone with no data yet counts as active: it is read at the next cycle.
+        """
+        active = passive = 0
+        for topology_ids in self.plant_map.values():
+            for topology_id in topology_ids:
+                mode = ((self.data or {}).get(topology_id) or {}).get("mode")
+                if is_passive_mode(mode):
+                    passive += 1
+                else:
+                    active += 1
+        return active, passive
+
+    def _read_weight(self) -> float:
+        """W = active + passive / passive_multiplier, from the current modes."""
+        active, passive = self._zone_counts()
+        return read_weight(active, passive, self.passive_multiplier)
+
+    def _resolve_algorithm(self, now) -> str | None:
+        """Return the algorithm of this cycle: tiered, paced, or None (smart off).
+
+        Auto decides once per quota day from yesterday's demand at base and may
+        switch tiered -> paced inside the day; paced goes back to tiered only
+        at the next 00:00 UTC. The choice is persisted in the usage store.
+        """
+        if not self.smart_polling_enabled:
+            return None
+        if self.polling_algorithm not in (ALGORITHM_PACED, ALGORITHM_AUTO):
+            return ALGORITHM_TIERED
+        # Roll the counters first: the first tick after 00:00 UTC must pace
+        # (and decide) on the new day, not on yesterday's count.
+        self.api.ensure_quota_day()
+        if self.polling_algorithm == ALGORITHM_PACED:
+            return ALGORITHM_PACED
+
+        quota = self.daily_api_quota
+        today = self.api.tracking_day
+        state = self.api.auto_state
+        if state.get("day") != today.isoformat() or state.get("algorithm") not in (
+            ALGORITHM_TIERED, ALGORITHM_PACED
+        ):
+            algorithm, reason = auto_day_start(
+                self.api.yesterday_base_demand, state.get("algorithm"), quota
+            )
+            self.api.set_auto_state(today, algorithm, reason)
+            _LOGGER.info("Polling algorithm auto: %s for today (%s)", algorithm, reason)
+        elif state["algorithm"] == ALGORITHM_TIERED:
+            day_fraction = (now - quota_day_start(now)) / QUOTA_DAY_LENGTH
+            reason = auto_in_day_switch(
+                self.projected_daily_calls, day_fraction, quota, now
+            )
+            if reason:
+                self.api.set_auto_state(today, ALGORITHM_PACED, reason)
+                _LOGGER.info("Polling algorithm auto: switching to paced (%s)", reason)
+        return self.api.auto_state["algorithm"]
+
+    def _account_base_demand(self, now) -> None:
+        """Add this cycle's demand at base (W x elapsed / base) to the day's total.
+
+        The first cycle after a (re)start counts one base tick. The calls the
+        status reads actually spend are subtracted in _read_status, so the
+        day's demand is every other call plus the reads polling at base would
+        have made. No API call.
+        """
+        elapsed = (
+            self.normal_interval if self._last_cycle_time is None
+            else now - self._last_cycle_time
+        )
+        self._last_cycle_time = now
+        self.api.add_base_demand(
+            base_demand(self._read_weight(), elapsed, self.normal_interval)
+        )
+
+    def _paced_cycle(self, now) -> tuple[bool, timedelta, timedelta, int]:
+        """Compute the paced tick; return (frozen, active, passive interval, remaining).
+
+        I = max(base, W x T / B), with T the time to 00:00 UTC and B the quota
+        minus the calls used and the scheduled C2C slow retries left today.
+        Frozen when the remaining calls fall below the common floor or no
+        budget is left; the tick then stays at base (frozen cycles cost no call).
+        Sets update_interval (applies from the next tick) unless in Cool Down.
+        """
+        quota = self.daily_api_quota
+        used = self.api.call_count
+        remaining = quota - used
+        day_end = quota_day_start(now) + QUOTA_DAY_LENGTH
+        plan = self.c2c_slow_retry_plan
+        known = known_c2c_calls(
+            plan[0] if plan else None, plan[1] if plan else 0,
+            day_end, timedelta(seconds=C2C_SLOW_RETRY),
+        )
+        interval = paced_interval(
+            self.normal_interval, day_end - now, self._read_weight(), quota, used, known
+        )
+        frozen = remaining < frozen_threshold(quota) or interval is None
+        if frozen:
+            tick = self.normal_interval
+            self.current_tier = TIER_FROZEN
+            _LOGGER.warning(
+                "API BUDGET EXHAUSTED (%d left, %d reserved for C2C retries). Freezing "
+                "scheduled polling until the quota reset at 00:00 UTC; relying on webhook push.",
+                remaining, known,
+            )
+        else:
+            tick = interval
+            self.current_tier = TIER_PACED
+            _LOGGER.debug(
+                "Paced polling: tick %.1f min (%d left, %d C2C retries due)",
+                tick.total_seconds() / 60, remaining, known,
+            )
+        self._paced_interval = tick
+        if not self.in_cool_down:
+            self.update_interval = tick
+        return frozen, tick, tick * self.passive_multiplier, remaining
+
+    def set_polling_algorithm(self, option: str) -> None:
+        """Apply the Smart Energy Saving option chosen by the user.
+
+        Leaving paced (to off or tiered) restores the base tick at once (unless
+        in Cool Down); auto keeps the tick until the next cycle resolves it;
+        the next cycle resolves the algorithm, so the caller requests a refresh.
+        """
+        self.polling_algorithm = option
+        if (
+            self.active_algorithm == ALGORITHM_PACED
+            and option in (ALGORITHM_OFF, ALGORITHM_TIERED)
+            and not self.in_cool_down
+        ):
+            self.update_interval = self.normal_interval
+
+    def _interval_after_cool_down(self) -> timedelta:
+        """Tick restored on Cool Down recovery: paced I, or base for tiered / off."""
+        if self.active_algorithm == ALGORITHM_PACED:
+            return self._paced_interval
+        return self.normal_interval
+
+    async def _read_status(self, plant_id: str, topology_id: str) -> dict[str, Any]:
+        """Read one thermostat's status; subtract its calls from the demand accumulator.
+
+        The demand at base replaces what polling actually spends, so the calls
+        of a status read (retries included) are taken out of the day's total.
+        A quota-day rollover during the read makes the delta negative: then the
+        calls belong to the new day's count and nothing is subtracted.
+        """
+        before = self.api.call_count
+        try:
+            return await self.api.get_chronothermostat_status(plant_id, topology_id)
+        finally:
+            spent = self.api.call_count - before
+            if spent > 0:
+                self.api.add_base_demand(-spent)
+
     async def _async_update_data(self) -> dict[str, Any]:
         """
         Fetch data from API sequentially.
@@ -226,6 +429,18 @@ class X8000Coordinator(DataUpdateCoordinator):
         # we stop scheduled polling entirely and rely on the (free) webhook push,
         # which prevents a self-inflicted rate-limit ban before the 00:00 UTC reset.
 
+        # Polling algorithm of this cycle (tiered / paced / None = smart off),
+        # then this cycle's demand at base (auto's input for tomorrow).
+        previous_algorithm = self.active_algorithm
+        algorithm = self._resolve_algorithm(now)
+        self.active_algorithm = algorithm
+        self._account_base_demand(now)
+        paced = algorithm == ALGORITHM_PACED
+        # Leaving paced (manual switch, auto at 00:00 UTC, smart polling off):
+        # back to the base tick. The setter applies from the next tick.
+        if previous_algorithm == ALGORITHM_PACED and not paced and not self.in_cool_down:
+            self.update_interval = self.normal_interval
+
         # Default: use the user-configured base interval (Normal / smart off).
         current_interval_active = self.normal_interval
         current_interval_passive = self.normal_interval * self.passive_multiplier
@@ -234,15 +449,19 @@ class X8000Coordinator(DataUpdateCoordinator):
         self.current_tier = TIER_OFF if not self.smart_polling_enabled else TIER_NORMAL
         frozen = False
 
-        if self.smart_polling_enabled:
+        if paced:
+            # PACED: constant pace on the daily budget; no economy/survival,
+            # no veto; the frozen floor is shared with tiered.
+            (
+                frozen, current_interval_active, current_interval_passive, remaining
+            ) = self._paced_cycle(now)
+        elif self.smart_polling_enabled:
             remaining = self.daily_api_quota - self.api.call_count
 
             # Derived tier thresholds (calls) and the frozen floor.
             thr_economy = self.daily_api_quota * ECONOMY_BUDGET_FRACTION
             thr_survival = self.daily_api_quota * SURVIVAL_BUDGET_FRACTION
-            thr_frozen = min(
-                FROZEN_BUDGET_MIN, self.daily_api_quota * FROZEN_BUDGET_FRACTION
-            )
+            thr_frozen = frozen_threshold(self.daily_api_quota)
 
             # Time-aware pacing veto (RELAXATION ONLY). If, at the current pace,
             # we are projected to finish the day within the quota, we are
@@ -344,7 +563,7 @@ class X8000Coordinator(DataUpdateCoordinator):
                         # Check status: "Active" (Heating/Cooling) vs "Passive" (Off)
                         mode = last_data.get("mode", "").lower()
                         # Treat 'off' and 'protection' (antifrost) as passive
-                        is_passive = (mode in ["off", "protection"])
+                        is_passive = is_passive_mode(mode)
                         
                         # Calculate specific interval for this device using DYNAMIC intervals
                         if is_passive:
@@ -352,8 +571,16 @@ class X8000Coordinator(DataUpdateCoordinator):
                         else:
                             required_interval = current_interval_active
                         
-                        # Check if it's time to update
-                        if now - last_update < required_interval:
+                        # Check if it's time to update. Paced: due rule with
+                        # half-tick tolerance (the tick drifts every cycle).
+                        if paced:
+                            not_due = not is_due(
+                                now - last_update, current_interval_active,
+                                self.passive_multiplier if is_passive else 1,
+                            )
+                        else:
+                            not_due = now - last_update < required_interval
+                        if not_due:
                             should_update = False
                             # Increment diagnostic counter
                             self.api.record_skip()
@@ -372,7 +599,7 @@ class X8000Coordinator(DataUpdateCoordinator):
 
                 try:
                     # Request status from API
-                    response = await self.api.get_chronothermostat_status(plant_id, topology_id)
+                    response = await self._read_status(plant_id, topology_id)
                     
                     status_code = response.get("status_code")
                     
@@ -387,9 +614,10 @@ class X8000Coordinator(DataUpdateCoordinator):
                         if self.in_cool_down:
                             _LOGGER.info("API request successful. Resetting update interval.")
                             
-                            # Reset flag and restore user-configured normal interval
+                            # Reset flag and restore the interval of the
+                            # algorithm in use (base, or the paced tick).
                             self.in_cool_down = False
-                            self.update_interval = self.normal_interval
+                            self.update_interval = self._interval_after_cool_down()
                             
                             # Dismiss the global persistent notification automatically if we recovered
                             self._dismiss(NOTIFICATION_ID_COOL_DOWN)

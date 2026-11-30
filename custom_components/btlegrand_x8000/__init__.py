@@ -8,11 +8,13 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 # Import the correct exception that blocks the restart loop
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.loader import async_get_integration
+from homeassistant.util import dt as dt_util
 
 from .api import (
     RateLimitError,
@@ -26,11 +28,14 @@ from .const import (
     C2C_SLOW_RETRY,
     C2C_SUBSCRIBE_SPACING,
     C2C_UNAVAILABLE_STATUS,
+    CONF_POLLING_ALGORITHM,
+    LEGACY_SMART_POLLING_UNIQUE_ID,
     DOMAIN,
     LEGACY_ISSUE_C2C_UNAVAILABLE,
     WEBHOOK_ID,
 )
 from .coordinator import X8000Coordinator
+from .polling import migrated_polling_options
 from .webhook import X8000WebhookHandler
 
 _LOGGER = logging.getLogger(__name__)
@@ -240,13 +245,48 @@ def _schedule_c2c_retry(
                 hass, entry, api, coordinator, webhook_url, still_failed, attempt + 1
             )
         else:
+            coordinator.c2c_slow_retry_plan = None
             _LOGGER.info("All C2C subscriptions registered successfully after retry.")
 
     coordinator.c2c_retry_unsub = async_call_later(hass, delay, _retry)
+    # The paced budget reserves the slow retries still due today: one call per
+    # pending plant every C2C_SLOW_RETRY from the next attempt. Fast retries
+    # are few and early, so they are not reserved (they show in the count).
+    coordinator.c2c_slow_retry_plan = (
+        (dt_util.utcnow() + timedelta(seconds=delay), len(pending)) if slow else None
+    )
     _LOGGER.log(
         schedule_level,
         "Scheduled C2C subscription retry in %ss for %s plant(s).", delay, len(pending)
     )
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Migrate a config entry to the current version.
+
+    1.1 -> 1.2: the Smart Energy Saving switch becomes a select. The old bool
+    option maps to the algorithm (False -> off, True or missing -> tiered) and
+    is dropped; the orphaned switch is removed from the entity registry (the
+    platforms are set up after the migration, so it is not re-added). A newer
+    major version (downgrade) is refused.
+    """
+    if entry.version > 1:
+        return False
+    if entry.minor_version < 2:
+        options = migrated_polling_options(entry.options)
+        registry = er.async_get(hass)
+        switch_id = registry.async_get_entity_id(
+            "switch", DOMAIN,
+            f"{DOMAIN}_{LEGACY_SMART_POLLING_UNIQUE_ID}_{entry.entry_id}",
+        )
+        if switch_id:
+            registry.async_remove(switch_id)
+        hass.config_entries.async_update_entry(entry, options=options, minor_version=2)
+        _LOGGER.info(
+            "Migrated config entry to version 1.2 (Smart Energy Saving: %s)",
+            options[CONF_POLLING_ALGORITHM],
+        )
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -397,6 +437,7 @@ def _cancel_c2c_retry(coordinator) -> None:
     if unsub:
         unsub()
         coordinator.c2c_retry_unsub = None
+    coordinator.c2c_slow_retry_plan = None
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

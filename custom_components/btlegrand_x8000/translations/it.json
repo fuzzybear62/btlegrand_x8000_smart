@@ -182,8 +182,7 @@
           "cool_down_interval": "Periodo di Cool Down (minuti)",
           "webhook_debounce": "Debounce Webhook (secondi)",
           "notify_errors": "Abilita Notifiche Errore",
-          "btlg_api_daily_quota": "Quota Giornaliera API",
-          "smart_polling_enabled": "Risparmio Energetico Smart (Adattivo)"
+          "btlg_api_daily_quota": "Quota Giornaliera API"
         },
         "description": "Configura parametri avanzati per la stabilità delle API e la gestione della quota.",
         "title": "Opzioni Bticino Smarther"
@@ -229,6 +228,30 @@
     },
     "unknown_option": {
       "message": "Comando per {device} non inviato: opzione sconosciuta {option}."
+    }
+  },
+  "entity": {
+    "select": {
+      "polling_algorithm": {
+        "state": {
+          "off": "Disattivato",
+          "tiered": "A livelli (adattivo)",
+          "paced": "Cadenzato (costante)",
+          "auto": "Automatico"
+        }
+      }
+    },
+    "sensor": {
+      "polling_tier": {
+        "state": {
+          "disabled": "Disattivato",
+          "normal": "Normale",
+          "economy": "Risparmio",
+          "survival": "Sopravvivenza",
+          "paced": "Cadenzato",
+          "frozen": "Congelato"
+        }
+      }
     }
   }
 }

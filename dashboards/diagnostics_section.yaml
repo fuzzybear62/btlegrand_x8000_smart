@@ -27,7 +27,7 @@
 #   verify under Developer Tools -> States, filter "btlegrand")
 #     sensor.btlegrand_service_api_call_count        (total_increasing, resets @00:00 UTC)
 #     sensor.btlegrand_service_projected_daily_calls (measurement)
-#     sensor.btlegrand_service_polling_tier          (enum: disabled/normal/economy/survival/frozen)
+#     sensor.btlegrand_service_polling_tier          (enum: disabled/normal/paced/economy/survival/frozen)
 #     sensor.btlegrand_service_smart_polling_skips   (total_increasing)
 #     number.btlegrand_service_daily_api_quota       (tunable quota)
 #     sensor.btlegrand_api_budget_used               (helper, from templates file)
@@ -143,7 +143,7 @@ sections:
             name: Polling Tier
             icon: mdi:speedometer
             color: >-
-              {{ {'disabled':'grey','normal':'green','economy':'amber',
+              {{ {'disabled':'grey','normal':'green','paced':'teal','economy':'amber',
                   'survival':'orange','frozen':'red'}[states('sensor.btlegrand_service_polling_tier')] }}
             features_position: bottom
             vertical: false
@@ -193,13 +193,17 @@ sections:
             stroke_width: 2
             # Map the categorical state to a numeric "throttle depth". If this
             # lane renders empty, your tier states differ from the defaults.
+            # 'paced' sits between normal and economy: a constant pace slower
+            # than base only when the budget requires it, never a tier cut.
             transform: >-
-              return {'disabled':0,'normal':1,'economy':2,'survival':3,'frozen':4}[x];
+              return {'disabled':0,'normal':1,'paced':1.5,'economy':2,'survival':3,'frozen':4}[x];
             color_threshold:
               - value: 0
                 color: "#9e9e9e"
               - value: 1
                 color: "#43a047"
+              - value: 1.5
+                color: "#00897b"   # teal (paced)
               - value: 2
                 color: "#fbc02d"
               - value: 3

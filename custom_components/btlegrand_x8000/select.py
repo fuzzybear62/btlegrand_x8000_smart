@@ -6,14 +6,18 @@ from typing import Any
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceEntryType
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    CONF_POLLING_ALGORITHM,
     DOMAIN,
+    POLLING_ALGORITHMS,
     DEFAULT_MAX_TEMP,
     DEFAULT_MIN_TEMP,
     EXC_COMMAND_COOL_DOWN,
@@ -58,7 +62,73 @@ async def async_setup_entry(
             )
         )
 
+    # Service-level option: one per config entry, on the BtLegrand Service device.
+    entities.append(X8000PollingAlgorithmSelect(coordinator))
+
     async_add_entities(entities)
+
+
+class X8000PollingAlgorithmSelect(CoordinatorEntity, SelectEntity):
+    """Smart Energy Saving: off, tiered (adaptive), paced (constant) or auto.
+
+    Replaces the Smart Energy Saving switch of versions before 1.2: 'off' is
+    the switch turned off (every zone at the base interval). The option is
+    stored in the config entry options; the coordinator decides and applies
+    the pace.
+    """
+
+    _attr_has_entity_name = True
+    # English name as every entity of the integration: a stable entity_id
+    # (select.*smart_energy_saving) in every language; the translation key
+    # still translates the state labels.
+    _attr_name = "Smart Energy Saving"
+    _attr_translation_key = "polling_algorithm"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_options = POLLING_ALGORITHMS
+
+    def __init__(self, coordinator: X8000Coordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{DOMAIN}_polling_algorithm_{coordinator.entry.entry_id}"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Link this entity to the 'BtLegrand Service' virtual device."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self.coordinator.entry.entry_id)},
+            name="BtLegrand Service",
+            manufacturer="BtLegrand",
+            model="API Gateway",
+            entry_type=DeviceEntryType.SERVICE,
+        )
+
+    @property
+    def available(self) -> bool:
+        """Always available to allow configuration even during errors."""
+        return True
+
+    @property
+    def icon(self) -> str:
+        """Leaf while saving (any algorithm), speedometer at full speed (off)."""
+        return "mdi:leaf" if self.coordinator.smart_polling_enabled else "mdi:speedometer"
+
+    @property
+    def current_option(self) -> str:
+        """Return the option chosen by the user (not the one auto resolved)."""
+        return self.coordinator.polling_algorithm
+
+    async def async_select_option(self, option: str) -> None:
+        """Store the option, apply it to the coordinator and re-plan the pace."""
+        _LOGGER.info("User changed Smart Energy Saving to %s", option)
+        self.coordinator.set_polling_algorithm(option)
+        self.async_write_ha_state()
+        new_options = dict(self.coordinator.entry.options)
+        new_options[CONF_POLLING_ALGORITHM] = option
+        self.hass.config_entries.async_update_entry(
+            self.coordinator.entry, options=new_options
+        )
+        # The next cycle resolves the algorithm and the tick; a refresh only
+        # re-reads the zones that are due, so it costs no extra call.
+        await self.coordinator.async_request_refresh()
 
 
 class X8000BaseSelect(CoordinatorEntity, SelectEntity):

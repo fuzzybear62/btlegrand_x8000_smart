@@ -47,7 +47,6 @@ CONF_COOL_DOWN = "cool_down_interval"
 CONF_DEBOUNCE = "webhook_debounce"
 CONF_NOTIFY_ERRORS = "notify_errors"
 CONF_BTLG_DAILY_QUOTA = "btlg_api_daily_quota"
-CONF_SMART_POLLING = "smart_polling_enabled"
 CONF_PASSIVE_MULTIPLIER = "passive_multiplier"
 
 # Default option values.
@@ -56,7 +55,6 @@ DEFAULT_COOL_DOWN = 60           # minutes (wait after a rate-limit ban)
 DEFAULT_DEBOUNCE = 1.0           # seconds (window to group webhook events)
 DEFAULT_NOTIFY_ERRORS = True     # show a persistent notification on error
 DEFAULT_BTLG_DAILY_QUOTA = 500   # calls/day (Legrand Starter Kit limit)
-DEFAULT_SMART_POLLING = True     # adaptive polling on by default
 
 # Passive-mode multiplier: an OFF / antifrost thermostat is polled this many
 # times less often than an active (heating/cooling) one, e.g. with a 15 min
@@ -101,6 +99,70 @@ TIER_NORMAL = "normal"
 TIER_ECONOMY = "economy"
 TIER_SURVIVAL = "survival"
 TIER_FROZEN = "frozen"
+
+# Tier shown while the paced algorithm runs (no economy/survival there: the
+# pace itself adapts every cycle; frozen stays as the common floor).
+TIER_PACED = "paced"
+# Every state of the Polling Tier sensor (ENUM options), single list.
+TIER_STATES = [
+    TIER_OFF, TIER_NORMAL, TIER_ECONOMY, TIER_SURVIVAL, TIER_PACED, TIER_FROZEN,
+]
+
+# Thermostat modes polled as passive (slower): off and antifrost. Every other
+# mode, automatic included, is active.
+PASSIVE_MODES = ("off", "protection")
+
+# --- Polling algorithm (Smart Energy Saving select) ---
+# Config-entry option key and its values. 'off' polls every zone at the base
+# interval (no tiers, no passive slow-down: the old switch turned off);
+# 'tiered' is the adaptive tier rule above (unchanged); 'paced' spreads the remaining daily budget evenly until
+# 00:00 UTC; 'auto' picks one of the two once per quota day from yesterday's
+# demand, and may switch tiered -> paced inside the day (never back).
+CONF_POLLING_ALGORITHM = "polling_algorithm"
+ALGORITHM_OFF = "off"
+ALGORITHM_TIERED = "tiered"
+ALGORITHM_PACED = "paced"
+ALGORITHM_AUTO = "auto"
+POLLING_ALGORITHMS = [ALGORITHM_OFF, ALGORITHM_TIERED, ALGORITHM_PACED, ALGORITHM_AUTO]
+# Default for existing and new installs (user decision 30-11): tiered is the
+# only value provably identical to the behaviour before the selector.
+DEFAULT_POLLING_ALGORITHM = ALGORITHM_TIERED
+# Option key of the Smart Energy Saving switch before 1.2 (bool), read only by
+# the config-entry migration, and the unique_id prefix of that switch, whose
+# orphaned registry entry the migration removes.
+LEGACY_CONF_SMART_POLLING = "smart_polling_enabled"
+LEGACY_SMART_POLLING_UNIQUE_ID = "smart_polling"
+
+# Auto: day-start band around the quota, as a fraction of it. Yesterday's demand
+# at base >= quota * (1 + H) starts the day paced, <= quota * (1 - H) tiered,
+# in between keeps the previous choice. Empirical, chosen within 0.02-0.10:
+# below 0.02 the day-to-day noise of 10-20 command calls (2-4 % of the quota)
+# flips the choice on a borderline day; above 0.10 a 5 on + 2 off day (demand
+# about 1.1 x quota) stays tiered and its evening reads decay to 30 min.
+AUTO_DAY_HYSTERESIS = 0.05
+# Auto: in-day switch tiered -> paced when the projected daily calls exceed
+# quota * (1 + margin). Empirical, chosen within 0.08-0.20: at 0.05 a day that
+# switches zones on and off was moved to paced at 08:06 UTC by its morning peak
+# and lost evening minutes (15-18 min instead of 15); 0.10 and 0.20 gave the
+# same results on every simulated case, and 0.10 catches a 3+4 -> 7+0 day at
+# 01:00 UTC; above 0.20 the switch comes later and costs evening minutes.
+AUTO_SWITCH_MARGIN = 0.10
+# Paced: a zone is due when its last read is older than its interval minus this
+# fraction of the tick. The paced tick changes slightly every cycle, so a strict
+# comparison would make a zone read 21.9 min ago wait a whole extra tick when
+# the tick grows to 22.0. Derived, not tuned: any tolerance in (0, 1) tick
+# works; 0.5 is the midpoint between "one tick early" and "one tick late".
+# Applied to active zones too, so a refresh requested by an option entity right
+# after a tick does not read every active zone again.
+PACED_DUE_TOLERANCE = 0.5
+
+# Codes of the auto decision, shown (with their figures) in the Polling Tier
+# sensor's auto_reason attribute.
+AUTO_REASON_NO_HISTORY = "no_history"
+AUTO_REASON_DAY_START_PACED = "day_start_paced"
+AUTO_REASON_DAY_START_TIERED = "day_start_tiered"
+AUTO_REASON_DAY_START_KEPT = "day_start_kept"
+AUTO_REASON_SWITCHED_PACED = "switched_paced"
 
 # Below this fraction of the day elapsed the projected-daily-calls figure is
 # too noisy to be meaningful, so the diagnostic sensor reports the raw count.

@@ -35,20 +35,21 @@ Coordinator data shape (flat): `{ topology_id: <chronothermostat dict>, ... }`.
 | File | Lines | Role |
 |------|------:|------|
 | `manifest.json` | 12 | domain `btlegrand_x8000`, cloud_polling, `webhook` dependency, `integration_type: hub` |
-| `const.py` | 179 | DOMAIN, endpoints, `CONF_*` option keys, defaults, tuning bounds, derived tier policy |
-| `__init__.py` | 420 | setup/unload, C2C subscription (+ background retry on transient failure; one-time cleanup of the 1.5.18–1.5.19 repair issue), webhook registration |
+| `const.py` | 254 | DOMAIN, endpoints, `CONF_*` option keys, defaults, tuning bounds, derived tier policy |
+| `__init__.py` | 467 | setup/unload, C2C subscription (+ background retry on transient failure; one-time cleanup of the 1.5.18–1.5.19 repair issue), webhook registration |
 | `cloud_session.py` | 54 | `async_get_cloud_session` — the one cookie-less aiohttp session for every Legrand cloud call |
 | `auth.py` | 230 | OAuth code exchange + token refresh (cookie-less cloud session) |
 | `api.py` | 872 | `X8000Api` — HTTP, rate-limit/401 handling, usage Store |
-| `coordinator.py` | 945 | `X8000Coordinator` — adaptive polling, cool-down, webhook merge, UI notifications, command errors |
+| `coordinator.py` | 1174 | `X8000Coordinator` — adaptive polling (tiered / paced / auto), cool-down, webhook merge, UI notifications, command errors |
+| `polling.py` | 159 | Pure decisions of the polling algorithms (paced tick, due rule, auto choice, demand at base); no HA import, host-tested in `tests/` |
 | `webhook.py` | 99 | `X8000WebhookHandler` — validates push, fans out to coordinators |
 | `config_flow.py` | 960 | 3-step user flow (creds → auth code → select thermostats) + reconfigure menu (external URL / renew credentials) |
 | `climate.py` | 498 | `X8000Climate` — the thermostat entity |
 | `sensor.py` | 803 | 7 per-device sensors + singleton diagnostics (API count, skips, polling tier, projected calls, token expiry) |
 | `binary_sensor.py` | 88 | `X8000AuthProblemBinarySensor` — auth-health (PROBLEM) |
-| `select.py` | 383 | Program + Boost select entities |
+| `select.py` | 454 | Program + Boost select entities; Smart Energy Saving (service device) |
 | `number.py` | 338 | 5 CONFIG numbers (interval, cool-down, debounce, quota, passive multiplier) |
-| `switch.py` | 215 | 2 CONFIG switches (notify errors, smart polling) |
+| `switch.py` | 140 | 1 CONFIG switch (notify errors) |
 | `button.py` | 81 | Force-token-refresh button |
 | `services.yaml` | 2 | empty (services removed; use entities) |
 | `translations/` | — | en, it, de, es, fr, pt |
@@ -64,8 +65,8 @@ switch, button.
   `CONF_COOL_DOWN="cool_down_interval"`, `CONF_DEBOUNCE="webhook_debounce"`,
   `CONF_NOTIFY_ERRORS="notify_errors"`,
   `CONF_BTLG_DAILY_QUOTA="btlg_api_daily_quota"`,
-  `CONF_SMART_POLLING="smart_polling_enabled"`,
-  `CONF_PASSIVE_MULTIPLIER="passive_multiplier"`.
+  `CONF_PASSIVE_MULTIPLIER="passive_multiplier"`,
+  `CONF_POLLING_ALGORITHM="polling_algorithm"`.
 - Bounds used by `number.py`: `MIN/MAX_UPDATE_INTERVAL`, `MIN/MAX_COOL_DOWN`,
   `MIN/MAX_DEBOUNCE` (0.5–5.0s), `MIN/MAX_BTLG_DAILY_QUOTA` (100–10000),
   `MIN/MAX_PASSIVE_MULTIPLIER` (1–12).
@@ -79,6 +80,11 @@ switch, button.
   `active × passive_multiplier`. Tier labels `TIER_*`. At defaults (15 min /
   quota 500 / 4×) the enforced values are 100/40 (thresholds) and 30/60
   (Economy active/passive minutes).
+- Polling algorithm (Smart Energy Saving): `ALGORITHM_OFF/TIERED/PACED/AUTO`, `POLLING_ALGORITHMS`,
+  `DEFAULT_POLLING_ALGORITHM` (tiered); `TIER_PACED` and `TIER_STATES` (the
+  Polling Tier enum); `PASSIVE_MODES`; `AUTO_DAY_HYSTERESIS` (0.05, day-start
+  band), `AUTO_SWITCH_MARGIN` (0.10, in-day switch), `PACED_DUE_TOLERANCE`
+  (0.5 tick), each with its range comment; `AUTO_REASON_*` codes.
 - `PROJECTION_MIN_DAY_FRACTION` (0.04) — below this the projected-calls sensor
   reports the raw count instead of a noisy extrapolation.
 - C2C retry: `C2C_RETRY_DELAYS` (backoff, s) and `C2C_SLOW_RETRY` (6 h, then
@@ -97,6 +103,13 @@ switch, button.
 
 ## 4. __init__.py (`__init__.py`)
 
+- `async_migrate_entry` — config entry 1.1 → 1.2 (`config_flow.MINOR_VERSION`):
+  `polling.migrated_polling_options` maps the old `smart_polling_enabled`
+  (`LEGACY_CONF_SMART_POLLING`) to `polling_algorithm` (False → off, else
+  tiered) and drops it; the orphaned Smart Energy Saving switch is removed from
+  the entity registry (`LEGACY_SMART_POLLING_UNIQUE_ID`); a newer major is refused.
+- `_schedule_c2c_retry` keeps `coordinator.c2c_slow_retry_plan` = (next slow
+  attempt UTC, pending plants), None for fast retries, on success and on cancel.
 - `async_setup_entry:` builds api + coordinator; `await
   coordinator.async_config_entry_first_refresh()` guarded so a boot-time rate
   limit does **not** raise `ConfigEntryNotReady` into a retry loop.
@@ -173,8 +186,14 @@ switch, button.
   where the source of the reset time is noted), used by `_check_quota_day_reset` and by `coordinator.projected_daily_calls`. Reset
   rule: only a later quota day resets; a stored date ahead of the UTC day (an
   upgrade from ≤ 1.5.19, which stored the local date, between local midnight and
-  00:00 UTC) keeps its stats and is re-dated to today. Store version unchanged
-  (same shape).
+  00:00 UTC) keeps its stats and is re-dated to today.
+- Store version 1.2 (`STORAGE_MINOR_VERSION`, `_UsageStore._async_migrate_func`:
+  1.1 data is kept as is; a missing key means no history). Adds the demand
+  accumulator `usage_stats["base_demand_offset"]` (`base_demand_today` =
+  total + offset; `add_base_demand`), `yesterday_base_demand` (set at the
+  quota-day rollover only when the day ended was yesterday, else None) and
+  `auto_state` `{"day", "algorithm", "reason"}` (`set_auto_state`).
+  `ensure_quota_day()` rolls the day before paced/auto read the counters.
 - Request loop status handling: 401 → locked refresh **at most once per
   request**, then one retry; a second 401 raises `AuthBrokenError`
   (re-authentication). 429 → `RateLimitError`; 403 with the Front Door
@@ -228,16 +247,30 @@ switch, button.
 
 Live state initialized in `__init__` from `entry.options`:
 `normal_interval`, `cool_down_interval`, `debounce_time`, `notify_errors`,
-`daily_api_quota`, `smart_polling_enabled`, `passive_multiplier`,
+`daily_api_quota`, `passive_multiplier`,
 `skipped_count`, `in_cool_down`. Smart-polling diagnostics also live here:
 `current_tier`, `current_interval_active`, `current_interval_passive`.
+Polling algorithm: `polling_algorithm` (the option, the only stored one;
+`smart_polling_enabled` is a property = option != off), `active_algorithm`
+(tiered / paced this cycle, None with smart polling off), `_paced_interval`,
+`c2c_slow_retry_plan` (set by `__init__._schedule_c2c_retry`).
 
 Key methods:
 - `projected_daily_calls` (property) — `call_count / day_fraction` (UTC quota day, `api.quota_day_start`);
   returns the raw count before `PROJECTION_MIN_DAY_FRACTION`. Backs the
   *Projected Daily Calls* diagnostic sensor.
 - `_async_update_data:` (adaptive poll loop):
-  - budget net — if smart polling, derive tier from
+  - algorithm — `_resolve_algorithm` (tiered option: tiered, no other work;
+    paced; auto: `polling.auto_day_start` once per quota day, then
+    `polling.auto_in_day_switch` tiered → paced only), then
+    `_account_base_demand` (W × elapsed / base; `_read_status` takes the
+    status reads' real calls back out). Leaving paced restores the base tick.
+  - paced — `_paced_cycle`: `polling.paced_interval` with the C2C slow retries
+    left today (`polling.known_c2c_calls`), frozen floor shared
+    (`polling.frozen_threshold`), `update_interval` = the tick (not in Cool
+    Down); zones due by `polling.is_due`. Cool Down recovery restores the tick
+    of the algorithm in use (`_interval_after_cool_down`).
+  - budget net (tiered) — if smart polling, derive tier from
     `remaining = daily_api_quota - call_count`: **frozen** (< `FROZEN` floor →
     skip all scheduled polls, rely on free webhooks), then a **pacing veto**
     (`on_track = projected_daily_calls < quota` → stay Normal; relaxation only,
@@ -382,6 +415,11 @@ Key methods:
   current option from `activationTime` (`_update_state_from_coordinator:163`).
 - `X8000ProgramSelect` options = program names; optimistic write + revert (both
   merge into the coordinator cache via `apply_optimistic`).
+- `X8000PollingAlgorithmSelect` — *Smart Energy Saving* (service device,
+  CONFIG, English `_attr_name` for a stable entity_id
+  `select.*smart_energy_saving`, translation key `polling_algorithm` for the
+  state labels, options off/tiered/paced/auto) → `coordinator.set_polling_algorithm`, persists the
+  option, requests a refresh.
 
 ### number.py (`number.py`)
 - `X8000BaseNumber._update_config_entry:111` — writes `entry.options` (no
@@ -390,8 +428,8 @@ Key methods:
   `CoolDown` (force_refresh=True), `Debounce`, `DailyQuota`, `PassiveMultiplier`.
 
 ### switch.py (`switch.py`)
-- `X8000NotifyErrorsSwitch`, `X8000SmartPollingSwitch` — mutate coordinator +
-  persist to options.
+- `X8000NotifyErrorsSwitch` — mutates coordinator + persists to options (the
+  Smart Energy Saving switch became a select in 1.2).
 
 ### button.py (`button.py`)
 - `X8000ForceTokenButton` → `coordinator.async_force_token_refresh()`. Always

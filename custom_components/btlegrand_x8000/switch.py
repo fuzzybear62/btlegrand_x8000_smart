@@ -16,7 +16,6 @@ from homeassistant.util import dt as dt_util
 from .const import (
     DOMAIN,
     CONF_NOTIFY_ERRORS,
-    CONF_SMART_POLLING,
 )
 from .coordinator import X8000Coordinator
 
@@ -34,7 +33,6 @@ async def async_setup_entry(
     # Instantiate the switch entity for controlling error notifications
     entities = [
         X8000NotifyErrorsSwitch(coordinator),
-        X8000SmartPollingSwitch(coordinator),
     ]
 
     async_add_entities(entities)
@@ -136,80 +134,6 @@ class X8000NotifyErrorsSwitch(CoordinatorEntity, SwitchEntity):
         
         # 'async_update_entry' returns a boolean, not an awaitable coroutine.
         # We removed the 'await' keyword to prevent the TypeError exception.
-        self.hass.config_entries.async_update_entry(
-            self.coordinator.entry, 
-            options=new_options
-        )
-
-
-class X8000SmartPollingSwitch(CoordinatorEntity, SwitchEntity):
-    """
-    Configuration switch to enable/disable Smart Energy Saving (Optimized Polling).
-    
-    If ON: Thermostats that are OFF (Passive) are polled less frequently (e.g. 4x slower).
-    If OFF: All thermostats are polled at the same standard interval.
-    """
-
-    _attr_has_entity_name = True
-    _attr_name = "Smart Energy Saving"
-    _attr_entity_category = EntityCategory.CONFIG
-    _attr_device_class = SwitchDeviceClass.SWITCH
-
-    def __init__(self, coordinator: X8000Coordinator) -> None:
-        """Initialize the switch entity."""
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{DOMAIN}_smart_polling_{coordinator.entry.entry_id}"
-        self._last_change_time = None
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Link this entity to the 'BtLegrand Service' virtual device."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.coordinator.entry.entry_id)},
-            name="BtLegrand Service",
-            manufacturer="BtLegrand",
-            model="API Gateway",
-            entry_type=DeviceEntryType.SERVICE,
-        )
-    
-    @property
-    def available(self) -> bool:
-        """Always available to allow configuration even during errors."""
-        return True
-
-    @property
-    def is_on(self) -> bool:
-        """Return True if smart polling is enabled."""
-        return self.coordinator.smart_polling_enabled
-
-    @property
-    def icon(self) -> str:
-        """Dynamic icon: Leaf for saving (ON), Speedometer for full speed (OFF)."""
-        return "mdi:leaf" if self.is_on else "mdi:speedometer"
-
-    async def async_turn_on(self, **kwargs: Any) -> None:
-        """Enable Smart Polling."""
-        await self._update_setting(True)
-
-    async def async_turn_off(self, **kwargs: Any) -> None:
-        """Disable Smart Polling."""
-        await self._update_setting(False)
-
-    async def _update_setting(self, enabled: bool) -> None:
-        """Helper to update setting in memory and disk."""
-        _LOGGER.info("User changed Smart Energy Saving to %s", "ON" if enabled else "OFF")
-
-        # 1. Update Coordinator Memory
-        self.coordinator.smart_polling_enabled = enabled
-        
-        # 2. Update local tracking
-        self._last_change_time = dt_util.utcnow()
-        self.async_write_ha_state()
-
-        # 3. Persist to Disk
-        new_options = dict(self.coordinator.entry.options)
-        new_options[CONF_SMART_POLLING] = enabled
-        
         self.hass.config_entries.async_update_entry(
             self.coordinator.entry, 
             options=new_options

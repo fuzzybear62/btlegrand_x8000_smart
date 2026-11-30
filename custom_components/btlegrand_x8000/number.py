@@ -147,7 +147,8 @@ class X8000BaseNumber(CoordinatorEntity, NumberEntity):
 class X8000UpdateIntervalNumber(X8000BaseNumber):
     """
     Configuration entity to adjust the Normal Polling Interval.
-    Default: 15 minutes.
+    Default: 15 minutes. Tiered polling uses it as the base interval; Paced
+    uses it as the fastest tick allowed (the pace never goes below it).
     """
     _attr_name = "Update Interval"
     _attr_icon = "mdi:timer-cog"

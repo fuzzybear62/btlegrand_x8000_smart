@@ -196,13 +196,39 @@ def quota_day(now: datetime | None = None) -> date:
 
 
 # STORAGE CONSTANTS
-# The usage store ({"date": "YYYY-MM-DD", "stats": {...}}) keeps its version:
-# its shape is unchanged in 1.5.20. Only the meaning of "date" moved from the
-# local day to the UTC quota day, and _load_usage_data reads an old local date
-# as-is with the rule documented there, so no migration step is needed.
+# The usage store ({"date": "YYYY-MM-DD", "stats": {...}}). In 1.5.20 only the
+# meaning of "date" moved from the local day to the UTC quota day, and
+# _load_usage_data reads an old local date as-is with the rule documented there.
+# Minor version 2 adds "yesterday_base_demand" (the demand at base of the
+# previous quota day, or absent) and "auto" (the auto algorithm's choice of the
+# day: {"day", "algorithm", "reason"}); "stats" gains "base_demand_offset".
+# _UsageStore migrates 1.1 by leaving the new keys absent, which auto reads as
+# "no history" (tiered). Older code ignores the extra keys: a downgrade is safe.
 STORAGE_KEY = f"{DOMAIN}.api_usage"
 STORAGE_VERSION = 1
+STORAGE_MINOR_VERSION = 2
+# usage_stats key of the demand accumulator: demand at base of the quota day =
+# total calls + this offset (the coordinator adds W x elapsed / base each cycle
+# and subtracts the calls its status reads spent). Reset with the counters.
+BASE_DEMAND_OFFSET_KEY = "base_demand_offset"
 SAVE_DELAY = 60  # Seconds to wait before writing to disk (Debounce)
+
+class _UsageStore(Store):
+    """Usage store with the minor-version migration (ENG-12).
+
+    HA's Store calls _async_migrate_func on a version mismatch
+    (homeassistant/helpers/storage.py, Store._async_load_data). 1.1 data has
+    no demand history and no auto choice: the keys stay absent.
+    """
+
+    async def _async_migrate_func(
+        self, old_major_version: int, old_minor_version: int, old_data: dict
+    ) -> dict:
+        """Return 1.1 data unchanged (new keys absent); other versions unsupported."""
+        if old_major_version == STORAGE_VERSION and old_minor_version < STORAGE_MINOR_VERSION:
+            return old_data
+        raise NotImplementedError
+
 
 # --- Custom Exceptions Definition ---
 class X8000ApiError(Exception):
@@ -337,6 +363,13 @@ class X8000Api:
         
         # Quota day (UTC) the stats belong to; drives the daily reset.
         self._current_tracking_date = quota_day()
+        # Demand at base of the previous quota day (auto algorithm), None
+        # when that day was not measured. Persisted.
+        self.yesterday_base_demand: float | None = None
+        # The auto algorithm's choice: {"day": ISO quota day, "algorithm",
+        # "reason"}. Kept by the coordinator, persisted here so a restart
+        # keeps the day's choice (paced goes back to tiered only at 00:00 UTC).
+        self.auto_state: dict[str, Any] = {}
 
         self.api_success_count = 0
         self.api_rate_limit_count = 0
@@ -348,7 +381,9 @@ class X8000Api:
         # __init__.py (await async_load_usage_data()) BEFORE the first refresh,
         # so the load cannot race with - and overwrite - counter increments made
         # by the first update cycle.
-        self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
+        self._store = _UsageStore(
+            hass, STORAGE_VERSION, STORAGE_KEY, minor_version=STORAGE_MINOR_VERSION
+        )
 
         # Cookie-less session shared with auth.py: HA's shared session sends
         # Legrand's cookies back, which triggers the Front Door 403 block.
@@ -400,6 +435,34 @@ class X8000Api:
         self.usage_stats["skips"] = self.usage_stats.get("skips", 0) + 1
         self._save_usage_data()
 
+    @property
+    def base_demand_today(self) -> float:
+        """Demand at base of the current quota day: total + accumulator offset."""
+        return self.call_count + self.usage_stats.get(BASE_DEMAND_OFFSET_KEY, 0.0)
+
+    def add_base_demand(self, delta: float) -> None:
+        """Add to the demand accumulator (negative for calls spent by status reads)."""
+        self.usage_stats[BASE_DEMAND_OFFSET_KEY] = (
+            self.usage_stats.get(BASE_DEMAND_OFFSET_KEY, 0.0) + delta
+        )
+        self._save_usage_data()
+
+    def set_auto_state(self, day: date, algorithm: str, reason: str) -> None:
+        """Store the auto algorithm's choice for the quota day ``day``."""
+        self.auto_state = {
+            "day": day.isoformat(), "algorithm": algorithm, "reason": reason,
+        }
+        self._save_usage_data()
+
+    @property
+    def tracking_day(self) -> date:
+        """Quota day the counters belong to."""
+        return self._current_tracking_date
+
+    def ensure_quota_day(self) -> None:
+        """Roll the counters if a new quota day started (before reading them)."""
+        self._check_quota_day_reset()
+
     async def async_load_usage_data(self) -> None:
         """Public entry point: load persisted usage stats before first refresh."""
         await self._load_usage_data()
@@ -427,6 +490,10 @@ class X8000Api:
                     stored_stats = {"total": data.get("count", 0)}
 
                 today = quota_day()
+                # Auto choice is kept whatever the day: the coordinator compares
+                # its "day" with the quota day.
+                auto_state = data.get("auto")
+                self.auto_state = auto_state if isinstance(auto_state, dict) else {}
 
                 # Convert stored string back to date object for comparison
                 try:
@@ -441,8 +508,17 @@ class X8000Api:
                         self.usage_stats["total"] = 0
                     # Re-dated to today: see the rule in the docstring.
                     self._current_tracking_date = today
+                    self.yesterday_base_demand = data.get("yesterday_base_demand")
                     _LOGGER.debug("Restored daily API stats: %s", self.usage_stats["total"])
                 else:
+                    # The stored day is the previous quota day: its demand is
+                    # yesterday's. Any older day leaves no history.
+                    if stored_date is not None and stored_date == today - timedelta(days=1):
+                        self.yesterday_base_demand = stored_stats.get("total", 0) + stored_stats.get(
+                            BASE_DEMAND_OFFSET_KEY, 0.0
+                        )
+                    else:
+                        self.yesterday_base_demand = None
                     self.usage_stats = {"total": 0}
                     self._current_tracking_date = today
                     _LOGGER.debug("New day detected (Stored: %s, Today: %s). Resetting API stats.", stored_date, today)
@@ -458,6 +534,8 @@ class X8000Api:
         return {
             "date": self._current_tracking_date.isoformat(),
             "stats": self.usage_stats,
+            "yesterday_base_demand": self.yesterday_base_demand,
+            "auto": self.auto_state,
         }
 
     def _check_quota_day_reset(self):
@@ -473,6 +551,12 @@ class X8000Api:
                 "Quota day rollover at 00:00 UTC (Old: %s, New: %s). Resetting Daily Quota.",
                 self._current_tracking_date, today
             )
+            # The day just ended becomes yesterday's demand when it is the
+            # previous quota day; a longer gap (HA off) leaves no history.
+            if self._current_tracking_date == today - timedelta(days=1):
+                self.yesterday_base_demand = self.base_demand_today
+            else:
+                self.yesterday_base_demand = None
             self.usage_stats = {"total": 0}
             self._current_tracking_date = today
             # Trigger immediate save to update the date on disk

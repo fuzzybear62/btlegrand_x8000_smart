@@ -59,8 +59,7 @@
           "cool_down_interval": "Abklingzeit/Cool Down (Minuten)",
           "webhook_debounce": "Webhook-Entprellung (Sekunden)",
           "notify_errors": "Fehlerbenachrichtigungen aktivieren",
-          "btlg_api_daily_quota": "Tägliches API-Kontingent",
-          "smart_polling_enabled": "Intelligentes Energiesparen (Adaptiv)"
+          "btlg_api_daily_quota": "Tägliches API-Kontingent"
         },
         "description": "Konfigurieren Sie erweiterte Parameter für API-Stabilität und Kontingentverwaltung.",
         "title": "Optionen für Bticino Smarther"
@@ -188,6 +187,30 @@
     },
     "unknown_option": {
       "message": "Befehl für {device} nicht gesendet: unbekannte Option {option}."
+    }
+  },
+  "entity": {
+    "select": {
+      "polling_algorithm": {
+        "state": {
+          "off": "Aus",
+          "tiered": "Gestuft (adaptiv)",
+          "paced": "Gleichmäßig (konstant)",
+          "auto": "Automatisch"
+        }
+      }
+    },
+    "sensor": {
+      "polling_tier": {
+        "state": {
+          "disabled": "Deaktiviert",
+          "normal": "Normal",
+          "economy": "Sparmodus",
+          "survival": "Notbetrieb",
+          "paced": "Gleichmäßig",
+          "frozen": "Eingefroren"
+        }
+      }
     }
   }
 }
