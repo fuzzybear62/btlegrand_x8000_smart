@@ -9,7 +9,7 @@
 # view's 3 columns -> its internal grid is 12 x 3 = 36 columns wide).
 #
 # PREREQUISITES
-#   1. ApexCharts Card (HACS): https://github.com/RomRider/apexcharts-card
+#   1. ApexCharts Card (Marketplace): https://github.com/RomRider/apexcharts-card
 #   2. The two helper sensors from `diagnostics_templates.yaml` (for the gauges).
 #   3. Recorder + long-term statistics enabled (default in HA). The 30-day charts
 #      read HA statistics, so they populate from the moment stats start; the

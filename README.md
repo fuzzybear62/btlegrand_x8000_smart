@@ -26,7 +26,7 @@ volume stays inside the quota.
 1. [Features](#features)
 2. [Requirements](#requirements)
 3. [Installation](#installation)
-   - [Via HACS (recommended)](#via-hacs-recommended)
+   - [Via the Marketplace (recommended)](#via-the-marketplace-recommended)
    - [Manual installation](#manual-installation)
 4. [Configuration](#configuration)
    - [Setup flow](#setup-flow)
@@ -91,20 +91,21 @@ volume stays inside the quota.
 
 ## Installation
 
-### Via HACS (recommended)
+### Via the Marketplace (recommended)
 
-This repository ships a `hacs.json` and is installable as a **HACS custom
-repository**:
+This repository ships a `hacs.json` and is installable as a **custom repository**
+of the Home Assistant **Marketplace** (the built-in successor of HACS since
+Home Assistant 2026.11; HACS custom repositories carry over automatically):
 
-1. In Home Assistant, open **HACS → Integrations**.
-2. Open the top-right menu (⋮) and choose **Custom repositories**.
-3. Add the repository URL
-   `https://github.com/fuzzybear62/btlegrand_x8000_smart` and select the
-   **Integration** category.
-4. The card **"Legrand/Bticino Smarther X8000 (non-Netatmo)"** now appears in HACS —
-   click **Download**.
-5. **Restart Home Assistant.**
-6. Add the integration: **Settings → Devices & Services → Add Integration →**
+1. In Home Assistant, open **Settings → Marketplace**.
+2. Select **Add from link** (top right) and enter
+   `https://github.com/fuzzybear62/btlegrand_x8000_smart` under **GitHub link**,
+   then **Add** (the Marketplace asks for a GitHub connection the first time).
+3. Open **"Legrand/Bticino Smarther X8000 (non-Netatmo)"** in the list and select
+   **Install**, then **Install** again in the dialog.
+4. **Restart Home Assistant** if asked (a repair under **Settings → System →
+   Repairs** can do it for you).
+5. Add the integration: **Settings → Devices & Services → Add Integration →**
    *Legrand/Bticino Smarther X8000*.
 
 ### Manual installation
@@ -113,7 +114,7 @@ repository**:
    `config/custom_components/` directory. The final path must be
    `config/custom_components/btlegrand_x8000/manifest.json`.
 2. **Restart Home Assistant.**
-3. Add the integration as in step 6 above.
+3. Add the integration as in step 5 above.
 
 ---
 
@@ -640,7 +641,7 @@ custom per-device chart.
 
 **Prerequisites.**
 
-1. **ApexCharts Card** from HACS ([RomRider/apexcharts-card](https://github.com/RomRider/apexcharts-card)) — the whole section is built on it.
+1. **ApexCharts Card** from the Marketplace ([RomRider/apexcharts-card](https://github.com/RomRider/apexcharts-card)) — the whole section is built on it.
 2. The two helper sensors: merge `diagnostics_templates.yaml` into your
    `configuration.yaml` (`template:` block) and restart / reload templates. They
    express usage as a percentage of the *live* Daily API Quota, so the gauges stay
@@ -740,3 +741,6 @@ forwards the webhook path.
 
 This is a community custom integration and is **not** officially affiliated with,
 endorsed by, or supported by Legrand or Bticino. Use at your own risk.
+
+This is a personal project, shared as-is: no support or maintenance is promised,
+and pull requests may go unanswered.
