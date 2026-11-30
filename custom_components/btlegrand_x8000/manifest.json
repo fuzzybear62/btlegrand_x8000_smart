@@ -1,6 +1,9 @@
 {
   "domain": "btlegrand_x8000",
   "name": "Legrand/Bticino Smarther X8000 (non-Netatmo)",
+  "categories": [
+    "climate.thermostats_heating"
+  ],
   "codeowners": [
     "@fuzzybear62"
   ],

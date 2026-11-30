@@ -5,6 +5,9 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [1.6.2] - 2026-11-30
 
+### Added
+- Manifest category `climate.thermostats_heating` (Marketplace catalog metadata).
+
 ### Changed
 - *Paced* reserves the calls that are not status reads still due today
   (commands, token, C2C): the budget it spreads is quota − calls used − the
