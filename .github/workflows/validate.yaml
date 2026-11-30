@@ -1,0 +1,29 @@
+# Repository checks of the Home Assistant Marketplace (catalog requirements):
+# hacs/action validates the repository (hacs.json, brand, description, topics,
+# issues, manifest categories); hassfest validates manifest.json, translations
+# and services.yaml the way Home Assistant core does.
+# Source: contributors.home-assistant.io/marketplace/reference/validation/
+name: Validate
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 3 * * 1"  # weekly, to catch new rules of either validator
+  workflow_dispatch:
+
+jobs:
+  hacs:
+    name: Marketplace validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: hacs/action@main
+        with:
+          category: integration
+
+  hassfest:
+    name: hassfest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: home-assistant/actions/hassfest@master

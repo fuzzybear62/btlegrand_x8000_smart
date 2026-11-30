@@ -742,5 +742,5 @@ forwards the webhook path.
 This is a community custom integration and is **not** officially affiliated with,
 endorsed by, or supported by Legrand or Bticino. Use at your own risk.
 
-This is a personal project, shared as-is: no support or maintenance is promised,
-and pull requests may go unanswered.
+This is a personal project, shared as-is: no support or maintenance is promised;
+issues and pull requests may go unanswered.
