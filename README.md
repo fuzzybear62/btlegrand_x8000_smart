@@ -358,8 +358,9 @@ polls stop entirely and the integration relies on the free webhook push until th
 quota resets at 00:00 UTC. This prevents a self-inflicted rate-limit ban.
 
 **Time-aware pacing (relaxation only).** The Economy / Survival tiers above are
-additionally *vetoed* whenever the **Projected Daily Calls** figure is still within
-the quota — i.e. when the current pace would comfortably finish the day under budget,
+additionally *vetoed* whenever the linear projection (calls used ÷ fraction of the
+day elapsed, the `linear_projection` attribute of **Projected Daily Calls**) is still
+within the quota — i.e. when the current pace would comfortably finish the day under budget,
 the integration stays at Normal cadence even though the absolute remaining looks low.
 This removes the annoying case of throttling late in the day (e.g. 90 calls left at
 23:00, which is plenty). The veto can only *relax*, never tighten: a one-off burst
@@ -392,9 +393,12 @@ which is the behaviour described above; *Off* disables the adaptive polling).
   was at least `quota × 1.05`, Tiered when at most `quota × 0.95`, otherwise the
   previous day's choice (the band avoids flip-flopping). With no history (first
   day, or Home Assistant off across a whole day) it starts with Tiered. Inside the
-  day it switches Tiered → Paced once **Projected Daily Calls** exceeds
-  `quota × 1.10` (after the first hour or so, when the projection means something);
-  it goes back to Tiered only at the next 00:00 UTC. The choice survives restarts.
+  day it switches Tiered → Paced once the *demand at base* going forward (the
+  `demand_at_base` attribute of **Projected Daily Calls**: calls used + the reads
+  left until 00:00 UTC at the Update Interval with the current zones + the other
+  calls at today's rate) exceeds `quota × 1.10`. It reads the zones on now, so it can
+  switch at any hour, the first one included; it goes back to Tiered only at the next
+  00:00 UTC. The choice survives restarts.
 
 *Example @ defaults (quota 500, base 15 min).* 6 active zones all day:
 `6 × 1440 / 500 ≈ 17.3 min` per tick with Paced, steady until midnight; Tiered
@@ -488,7 +492,8 @@ Under the singleton *"BtLegrand Service"* device:
 | **API Call Count (global)** | `sensor` | Diagnostic: total calls this quota day (resets at 00:00 UTC). |
 | **Smart Polling Skips** | `sensor` | Diagnostic: polls avoided by the optimizer. |
 | **Polling Tier** | `sensor` | Diagnostic: current throttle tier (disabled/normal/economy/survival/paced/frozen) + enforced intervals and the polling algorithm in attributes. |
-| **Projected Daily Calls** | `sensor` | Diagnostic: calls we are on track to make by the 00:00 UTC reset; compare to the quota. |
+| **Projected Daily Calls** | `sensor` | Diagnostic: calls we are on track to make by the 00:00 UTC reset at the current pace and zones; compare to the quota. |
+| **Active Thermostats** | `sensor` | Diagnostic: zones polled as active; passive and unread zones and the read weight in attributes. |
 | **Token Expiry** | `sensor` | Diagnostic (timestamp): when the current OAuth access token expires; `proactive_refresh_count` attribute counts pre-emptive renewals. |
 | **Authentication Problem** | `binary_sensor` | Diagnostic (problem): **on** only when auth is *permanently* broken and reauth is required — a transient blip does not trip it. |
 
@@ -499,10 +504,11 @@ Under the singleton *"BtLegrand Service"* device:
 
 ## Diagnostics
 
-Five diagnostic sensors let you *see* the adaptive machinery working instead of
+Six diagnostic sensors let you *see* the adaptive machinery working instead of
 trusting it blindly. Read them together: **Projected Daily Calls** answers "will I
 overshoot?", **Polling Tier** answers "am I being throttled right now, and how hard?",
-and the three counters explain "where did today's calls go?". Two further
+**Active Thermostats** answers "how many zones am I paying for?", and the three
+counters explain "where did today's calls go?". Two further
 **auth-health** diagnostics — **Token Expiry** and **Authentication Problem** —
 answer "is my connection to Legrand about to need attention?" (see below).
 
@@ -552,17 +558,41 @@ e.g. `day_start_paced: yesterday 612 >= 525`).
 > data still updates on real changes, it just won't self-poll.
 
 **Projected Daily Calls** — `sensor`, unit `calls`, state class `measurement`.
-The quota day's usage extrapolated to the 00:00 UTC reset:
-`calls_used ÷ fraction_of_day_elapsed`. This
-is the **single best gauge of real effectiveness** and the input to the pacing veto.
-Attributes: `daily_quota`, `over_budget` (`true` when the projection exceeds the
-quota). During roughly the first hour of the quota day (from 00:00 UTC) it reports the raw count instead,
-because dividing by a tiny elapsed-fraction would be wildly noisy.
-> *Example.* `264` used at 18:00 UTC = 0.75 of the day → projected `264 ÷ 0.75 = 352`.
-> That's under the 500 quota (`over_budget: false`), so the pacing veto keeps you at
-> **normal** cadence even as raw budget shrinks. If instead you'd burned `264` by
-> 10:00 (0.42 of day) → projected `≈ 629` (`over_budget: true`): the current pace
-> *would* overshoot, so the throttle is allowed to engage.
+The calls the quota day will end with at the current pace, projected forward to the
+00:00 UTC reset: `calls used + reads ahead + other calls ahead`, where
+- *reads ahead* = `W × T / tick`: `W` the read weight of the zones now (see
+  **Active Thermostats**), `T` the time left to 00:00 UTC and `tick` the active
+  interval in use (none while Frozen; every zone at each tick while Smart Energy
+  Saving is *Off* or in Cool Down);
+- *other calls ahead* = the rate so far of the calls that are not status reads
+  (commands, token, C2C) held until 00:00 UTC; in roughly the first hour of the day
+  the rate is taken over that hour, so a couple of start-up calls do not explode.
+
+This is the **single best gauge of real effectiveness**: it reacts as soon as zones
+are switched on or off, instead of waiting for the calls to pile up. Attributes:
+- `linear_projection` — `calls used ÷ fraction of the day elapsed` (the raw count in
+  roughly the first hour): the input of the Tiered pacing veto;
+- `demand_at_base` — the same forward projection with `tick` = Update Interval:
+  the input of Auto's in-day switch;
+- `daily_quota`, and `over_budget` (`true` when the state exceeds the quota).
+> *Example @ defaults (base 15 min, multiplier 4).* 3 active + 4 off zones,
+> `W = 3 + 4/4 = 4`, at 12:00 UTC with 216 calls used (192 reads + 24 other): projected
+> `216 + 4 × 48 + 24 = 432`, the same as the linear `216 ÷ 0.5`. Switch all 7 zones on
+> at 12:00: `W = 7`, projected `216 + 7 × 48 + 24 = 576` (`over_budget: true`) at once,
+> while the linear figure still reads 432; in Auto, the demand at base above
+> `550` moves the day to Paced.
+
+> *Known limit.* Modes come from the last read (or push), so a passive zone turned on
+> outside Home Assistant without a webhook is counted as active only at its next
+> read, up to `passive multiplier × tick` later.
+
+**Active Thermostats** — `sensor`, unit `thermostats`, state class `measurement`,
+diagnostic. The zones polled as *active* (last known mode not Off / anti-frost), so
+its history shows how many zones the day paid for. Attributes: `passive` (Off /
+anti-frost zones), `unread` (no data yet, polled as active until the first read) and
+`read_weight` (`W = active + unread + passive ÷ multiplier`, the reads per active
+interval that Paced, Auto and the projection use). It updates at every poll cycle,
+webhook push and command; the same known limit as above applies.
 
 **Token Expiry** — `sensor` (device class `timestamp`), diagnostic.
 When the current OAuth *access* token expires. The integration renews it

@@ -3,6 +3,24 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Active Thermostats** diagnostic sensor on the *BtLegrand Service* device:
+  the zones polled as active, with `passive`, `unread` and `read_weight` in
+  attributes (state class measurement, so its history is kept).
+
+### Changed
+- *Projected Daily Calls* now projects forward at the current pace: calls used
+  + the reads left until 00:00 UTC with the zones on now + the other calls
+  (commands, token, C2C) at today's rate. It reacts when zones are switched on
+  or off. New attributes `linear_projection` (the former figure, still the
+  Tiered pacing veto's input, unchanged) and `demand_at_base`; `over_budget`
+  follows the new state.
+- *Auto* switches Tiered → Paced inside the day on the forward demand at base
+  (`demand_at_base` above quota + 10%), at any hour of the day; `auto_reason`
+  reads `switched_paced: demand at base N > 550 at HH:MM UTC`.
+
 ## [1.6.0] - 2026-11-30
 
 ### Breaking

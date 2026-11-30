@@ -55,7 +55,6 @@ from .const import (
     TIER_ECONOMY,
     TIER_SURVIVAL,
     TIER_FROZEN,
-    PROJECTION_MIN_DAY_FRACTION,
     # Smart Energy Saving select (off / tiered / paced / auto)
     CONF_POLLING_ALGORITHM,
     DEFAULT_POLLING_ALGORITHM,
@@ -79,15 +78,18 @@ from .const import (
 )
 
 from .polling import (
+    ZoneSnapshot,
     auto_day_start,
     auto_in_day_switch,
     base_demand,
+    forward_projection,
     frozen_threshold,
     is_due,
     is_passive_mode,
     known_c2c_calls,
+    linear_projection,
     paced_interval,
-    read_weight,
+    zone_snapshot,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -222,6 +224,11 @@ class X8000Coordinator(DataUpdateCoordinator):
         )
         # Paced tick of the last cycle: restored on Cool Down recovery.
         self._paced_interval: timedelta = self.normal_interval
+        # Zones by polling class and their read weight W (ENG-01: the one
+        # count). Taken at the start of every cycle and whenever the listeners
+        # are notified (end of a cycle, webhook, command); the algorithm, the
+        # projections and the Active Thermostats sensor all read it.
+        self.zones: ZoneSnapshot = self._zone_snapshot()
         # Start of the previous cycle, for the demand accumulator.
         self._last_cycle_time = None
         # Scheduled C2C slow retry: (next attempt UTC, failing plants), or None.
@@ -245,25 +252,30 @@ class X8000Coordinator(DataUpdateCoordinator):
             return None
         return self.api.auto_state.get("reason")
 
-    def _zone_counts(self) -> tuple[int, int]:
-        """Return (active, passive) zones from the last known modes.
+    def _zone_snapshot(self) -> ZoneSnapshot:
+        """Count the zones from the modes of the last known data.
 
-        A zone with no data yet counts as active: it is read at the next cycle.
+        A zone with no data yet is "unread": polled as active at the next cycle.
         """
-        active = passive = 0
+        data = self.data or {}
+        modes = []
         for topology_ids in self.plant_map.values():
             for topology_id in topology_ids:
-                mode = ((self.data or {}).get(topology_id) or {}).get("mode")
-                if is_passive_mode(mode):
-                    passive += 1
-                else:
-                    active += 1
-        return active, passive
+                zone = data.get(topology_id)
+                modes.append(None if zone is None else (zone.get("mode") or ""))
+        return zone_snapshot(modes, self.passive_multiplier)
 
-    def _read_weight(self) -> float:
-        """W = active + passive / passive_multiplier, from the current modes."""
-        active, passive = self._zone_counts()
-        return read_weight(active, passive, self.passive_multiplier)
+    @callback
+    def async_update_listeners(self) -> None:
+        """Refresh the zone snapshot, then notify the entities.
+
+        DataUpdateCoordinator calls this after a cycle stored its data and from
+        async_set_updated_data (webhook); notify_listeners_only (after a command
+        and its apply_optimistic patch) calls it too. So every change of the
+        modes reaches the snapshot before any entity reads it.
+        """
+        self.zones = self._zone_snapshot()
+        super().async_update_listeners()
 
     def _resolve_algorithm(self, now) -> str | None:
         """Return the algorithm of this cycle: tiered, paced, or None (smart off).
@@ -294,10 +306,7 @@ class X8000Coordinator(DataUpdateCoordinator):
             self.api.set_auto_state(today, algorithm, reason)
             _LOGGER.info("Polling algorithm auto: %s for today (%s)", algorithm, reason)
         elif state["algorithm"] == ALGORITHM_TIERED:
-            day_fraction = (now - quota_day_start(now)) / QUOTA_DAY_LENGTH
-            reason = auto_in_day_switch(
-                self.projected_daily_calls, day_fraction, quota, now
-            )
+            reason = auto_in_day_switch(self._demand_at_base(now), quota, now)
             if reason:
                 self.api.set_auto_state(today, ALGORITHM_PACED, reason)
                 _LOGGER.info("Polling algorithm auto: switching to paced (%s)", reason)
@@ -317,7 +326,7 @@ class X8000Coordinator(DataUpdateCoordinator):
         )
         self._last_cycle_time = now
         self.api.add_base_demand(
-            base_demand(self._read_weight(), elapsed, self.normal_interval)
+            base_demand(self.zones.weight, elapsed, self.normal_interval)
         )
 
     def _paced_cycle(self, now) -> tuple[bool, timedelta, timedelta, int]:
@@ -339,7 +348,7 @@ class X8000Coordinator(DataUpdateCoordinator):
             day_end, timedelta(seconds=C2C_SLOW_RETRY),
         )
         interval = paced_interval(
-            self.normal_interval, day_end - now, self._read_weight(), quota, used, known
+            self.normal_interval, day_end - now, self.zones.weight, quota, used, known
         )
         frozen = remaining < frozen_threshold(quota) or interval is None
         if frozen:
@@ -387,7 +396,8 @@ class X8000Coordinator(DataUpdateCoordinator):
         """Read one thermostat's status; subtract its calls from the demand accumulator.
 
         The demand at base replaces what polling actually spends, so the calls
-        of a status read (retries included) are taken out of the day's total.
+        of a status read (retries included) are taken out of the day's total;
+        they are also counted as status reads, for the forward projection.
         A quota-day rollover during the read makes the delta negative: then the
         calls belong to the new day's count and nothing is subtracted.
         """
@@ -398,6 +408,7 @@ class X8000Coordinator(DataUpdateCoordinator):
             spent = self.api.call_count - before
             if spent > 0:
                 self.api.add_base_demand(-spent)
+                self.api.add_status_reads(spent)
 
     async def _async_update_data(self) -> dict[str, Any]:
         """
@@ -431,6 +442,8 @@ class X8000Coordinator(DataUpdateCoordinator):
 
         # Polling algorithm of this cycle (tiered / paced / None = smart off),
         # then this cycle's demand at base (auto's input for tomorrow).
+        # Zones of this cycle, from the last known modes (ENG-01: one count).
+        self.zones = self._zone_snapshot()
         previous_algorithm = self.active_algorithm
         algorithm = self._resolve_algorithm(now)
         self.active_algorithm = algorithm
@@ -473,7 +486,7 @@ class X8000Coordinator(DataUpdateCoordinator):
             # simply falls through to the absolute tiers. The frozen floor is
             # NOT subject to the veto: it is the absolute last-resort guard
             # against actually hitting zero.
-            on_track = self.projected_daily_calls < self.daily_api_quota
+            on_track = self.linear_projected_calls < self.daily_api_quota
 
             if remaining < thr_frozen:
                 # FROZEN: skip all scheduled polls this cycle; webhooks keep data fresh.
@@ -492,7 +505,7 @@ class X8000Coordinator(DataUpdateCoordinator):
                         "Budget low (%d left) but on track (projected %d <= quota %d); "
                         "pacing veto keeps Normal cadence.",
                         remaining,
-                        self.projected_daily_calls,
+                        self.linear_projected_calls,
                         self.daily_api_quota,
                     )
             elif remaining < thr_survival:
@@ -1002,25 +1015,58 @@ class X8000Coordinator(DataUpdateCoordinator):
         return self.api.skip_count
 
     @property
-    def projected_daily_calls(self) -> int:
-        """
-        Estimate the total API calls we are on track to make by the quota reset.
+    def linear_projected_calls(self) -> int:
+        """End-of-day calls extrapolated linearly: calls used / day fraction.
 
-        This is the headline effectiveness metric: extrapolate the calls used so
-        far over the fraction of the quota day already elapsed. Compared against
-        the daily quota it tells at a glance whether smart polling is keeping us
-        under budget. call_count resets at 00:00 UTC, Legrand's reset (see
-        api.quota_day_start), so the day here is the same UTC quota day.
+        The tiered on_track veto reads it (unchanged since before the forward
+        projection) and the Projected Daily Calls sensor shows it as the
+        linear_projection attribute. call_count resets at 00:00 UTC, Legrand's
+        reset (see api.quota_day_start), so the day is the same UTC quota day.
         """
-        used = self.api.call_count
         now = dt_util.utcnow()
         day_fraction = (now - quota_day_start(now)) / QUOTA_DAY_LENGTH
+        return linear_projection(self.api.call_count, day_fraction)
 
-        # Too early in the day: extrapolation would be wildly noisy, so just
-        # report the raw count instead of a meaningless projection.
-        if day_fraction < PROJECTION_MIN_DAY_FRACTION:
-            return used
-        return round(used / day_fraction)
+    def _forward(self, now, weight: float, tick: timedelta | None) -> float:
+        """Forward projection at ``now`` with the given read weight and tick."""
+        day_start = quota_day_start(now)
+        return forward_projection(
+            self.api.call_count, self.api.status_read_count,
+            now - day_start, day_start + QUOTA_DAY_LENGTH - now, weight, tick,
+        )
+
+    def _demand_at_base(self, now) -> float:
+        """Forward projection if the rest of the day were polled at base."""
+        return self._forward(now, self.zones.weight, self.normal_interval)
+
+    @property
+    def projected_daily_calls(self) -> int:
+        """End-of-day calls at the current pace: used + reads ahead + other calls ahead.
+
+        The tick and weight are those of the reads actually scheduled: no read
+        while frozen; every zone at each tick while Smart Energy Saving is off
+        or in Cool Down (no passive slow-down then); otherwise W at the active
+        interval in use. Backs the Projected Daily Calls sensor.
+        """
+        now = dt_util.utcnow()
+        if self.current_tier == TIER_FROZEN:
+            return round(self._forward(now, 0, None))
+        if self.in_cool_down or not self.smart_polling_enabled:
+            weight = self.zones.total
+            tick = self.update_interval or self.normal_interval
+        else:
+            weight, tick = self.zones.weight, self.current_interval_active
+        return round(self._forward(now, weight, tick))
+
+    @property
+    def projected_over_budget(self) -> bool:
+        """True when the forward projection exceeds the daily quota (sensor attribute)."""
+        return self.projected_daily_calls > self.daily_api_quota
+
+    @property
+    def demand_at_base(self) -> int:
+        """Forward demand at base (auto's in-day switch input), rounded for display."""
+        return round(self._demand_at_base(dt_util.utcnow()))
 
     def update_from_webhook(self, webhook_data: dict[str, Any]) -> None:
         """

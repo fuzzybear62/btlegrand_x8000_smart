@@ -1,4 +1,5 @@
-"""Pure decisions of the polling algorithms (paced pace, auto choice, demand).
+"""Pure decisions of the polling algorithms (paced pace, auto choice, demand,
+zone snapshot and end-of-day projections).
 
 No Home Assistant import: the coordinator owns the state and calls these
 functions every cycle, so the rules live in one place (ENG-01) and run in host
@@ -8,7 +9,9 @@ tests without the Home Assistant harness. Every value comes from const.py.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Iterable
 
 from .const import (
     ALGORITHM_OFF,
@@ -23,6 +26,7 @@ from .const import (
     AUTO_SWITCH_MARGIN,
     FROZEN_BUDGET_FRACTION,
     FROZEN_BUDGET_MIN,
+    OTHER_CALLS_MIN_ELAPSED,
     CONF_POLLING_ALGORITHM,
     LEGACY_CONF_SMART_POLLING,
     PACED_DUE_TOLERANCE,
@@ -44,6 +48,83 @@ def frozen_threshold(quota: float) -> float:
 def read_weight(n_active: int, n_passive: int, passive_multiplier: float) -> float:
     """Reads per active interval: W = active + passive / multiplier."""
     return n_active + n_passive / passive_multiplier
+
+
+@dataclass(frozen=True)
+class ZoneSnapshot:
+    """Zones by polling class at one moment, and the read weight they make.
+
+    ``active`` and ``passive`` come from the last known mode; ``unread`` zones
+    have no data yet and are polled as active (read at the next cycle), so
+    ``weight`` = (active + unread) + passive / multiplier.
+    """
+
+    active: int
+    passive: int
+    unread: int
+    weight: float
+
+    @property
+    def total(self) -> int:
+        """Every zone, whatever its class: the reads per tick with no slow-down."""
+        return self.active + self.passive + self.unread
+
+
+def zone_snapshot(modes: Iterable[str | None], passive_multiplier: float) -> ZoneSnapshot:
+    """Count the zones from their last known modes; None marks a zone not read yet."""
+    active = passive = unread = 0
+    for mode in modes:
+        if mode is None:
+            unread += 1
+        elif is_passive_mode(mode):
+            passive += 1
+        else:
+            active += 1
+    return ZoneSnapshot(
+        active, passive, unread,
+        read_weight(active + unread, passive, passive_multiplier),
+    )
+
+
+def linear_projection(used: int, day_fraction: float) -> int:
+    """End-of-day calls extrapolated linearly: used / day fraction.
+
+    Below PROJECTION_MIN_DAY_FRACTION the extrapolation is noise, so the raw
+    count is returned. The tiered on_track veto reads this figure.
+    """
+    if day_fraction < PROJECTION_MIN_DAY_FRACTION:
+        return used
+    return round(used / day_fraction)
+
+
+def other_calls_ahead(
+    used: int, status_reads: int, elapsed: timedelta, time_left: timedelta
+) -> float:
+    """Calls other than status reads (commands, token, C2C) still due today.
+
+    Their rate so far, (used - status reads) / elapsed, held until 00:00 UTC.
+    The elapsed time is floored at OTHER_CALLS_MIN_ELAPSED (first-hour noise,
+    and no division by zero at the start of the day).
+    """
+    other = max(0, used - status_reads)
+    return other * (time_left / max(elapsed, OTHER_CALLS_MIN_ELAPSED))
+
+
+def forward_projection(
+    used: int,
+    status_reads: int,
+    elapsed: timedelta,
+    time_left: timedelta,
+    weight: float,
+    tick: timedelta | None,
+) -> float:
+    """End-of-day calls going forward: used + reads ahead + other calls ahead.
+
+    Reads ahead = W x T / tick, T the time to 00:00 UTC; ``tick`` None means
+    no scheduled read is made (frozen), so no reads are ahead.
+    """
+    reads_ahead = weight * (time_left / tick) if tick else 0.0
+    return used + reads_ahead + other_calls_ahead(used, status_reads, elapsed, time_left)
 
 
 def known_c2c_calls(
@@ -125,22 +206,21 @@ def auto_day_start(
     return kept, f"{AUTO_REASON_DAY_START_KEPT}: yesterday {demand} in band"
 
 
-def auto_in_day_switch(
-    projected: float, day_fraction: float, quota: float, now: datetime
-) -> str | None:
+def auto_in_day_switch(demand: float, quota: float, now: datetime) -> str | None:
     """Reason to switch tiered -> paced inside the day, or None to stay.
 
-    Only once the projection is meaningful (day fraction at least
-    PROJECTION_MIN_DAY_FRACTION) and above quota x (1 + margin). The caller
-    applies it to tiered only: paced goes back to tiered only at 00:00 UTC.
+    ``demand`` is the forward demand at base: the end-of-day calls if the rest
+    of the day were polled at the base interval. Switch when it exceeds
+    quota x (1 + margin). No day-fraction gate: the reads ahead are not an
+    extrapolation, the other-calls term has its own floor, and a needless
+    switch costs nothing (paced runs at base while the budget covers W x T).
+    The caller applies it to tiered only: paced goes back at 00:00 UTC.
     """
-    if day_fraction < PROJECTION_MIN_DAY_FRACTION:
-        return None
     threshold = quota * (1 + AUTO_SWITCH_MARGIN)
-    if projected <= threshold:
+    if demand <= threshold:
         return None
     return (
-        f"{AUTO_REASON_SWITCHED_PACED}: projection {round(projected)} > "
+        f"{AUTO_REASON_SWITCHED_PACED}: demand at base {round(demand)} > "
         f"{round(threshold)} at {now.strftime('%H:%M')} UTC"
     )
 

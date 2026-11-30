@@ -164,15 +164,30 @@ AUTO_REASON_DAY_START_TIERED = "day_start_tiered"
 AUTO_REASON_DAY_START_KEPT = "day_start_kept"
 AUTO_REASON_SWITCHED_PACED = "switched_paced"
 
-# Below this fraction of the day elapsed the projected-daily-calls figure is
-# too noisy to be meaningful, so the diagnostic sensor reports the raw count.
-PROJECTION_MIN_DAY_FRACTION = 0.04  # ~ first hour of the day
+# Below this fraction of the day elapsed the linear projection (calls so far /
+# day fraction) is too noisy to be meaningful, so it reports the raw count; the
+# tiered on_track veto reads it. ~ first hour of the day.
+PROJECTION_MIN_DAY_FRACTION = 0.04
 
 # Length of the quota day. Legrand resets the daily call quota at 00:00 UTC.
 # Source: the user's observation of the quota (29-11-2026); Legrand's public
 # developer documentation does not state the reset time (to verify if it ever
 # does). The day boundary itself is api.quota_day_start().
 QUOTA_DAY_LENGTH = timedelta(days=1)
+# Forward projection: the rate of the calls other than status reads (commands,
+# token, C2C) is their count over max(elapsed, this floor). Derived, not tuned:
+# the linear projection's guard (same first-hour noise, one value, ENG-01). At
+# 00:05 UTC two token/setup calls over 5 min would extrapolate to ~570 more
+# calls, over the floor to ~50. It also keeps a zero elapsed (the first instant
+# of the quota day) from dividing by zero.
+OTHER_CALLS_MIN_ELAPSED = QUOTA_DAY_LENGTH * PROJECTION_MIN_DAY_FRACTION
+
+# Decimals of the read weight W shown by the Active Thermostats sensor
+# (presentation only; the coordinator keeps the exact value). Empirical, chosen
+# within 2-3 because W = active + passive / M, M in MIN..MAX_PASSIVE_MULTIPLIER
+# (1-12): one passive zone adds 1/M, down to 0.083, which 1 decimal would round
+# to 0.1 (0.25 to 0.2); 2 shows every step; 3 or more add digits, not information.
+READ_WEIGHT_DISPLAY_DECIMALS = 2
 
 # --- C2C (push) subscription retry ---
 # Backoff schedule (seconds) for retrying a failed C2C subscription in the

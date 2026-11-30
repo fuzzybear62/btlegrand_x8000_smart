@@ -29,6 +29,7 @@
 #     sensor.btlegrand_service_projected_daily_calls (measurement)
 #     sensor.btlegrand_service_polling_tier          (enum: disabled/normal/paced/economy/survival/frozen)
 #     sensor.btlegrand_service_smart_polling_skips   (total_increasing)
+#     sensor.btlegrand_service_active_thermostats    (measurement; attrs passive/unread/read_weight)
 #     number.btlegrand_service_daily_api_quota       (tunable quota)
 #     sensor.btlegrand_api_budget_used               (helper, from templates file)
 #     sensor.btlegrand_api_projected_used            (helper, from templates file)
@@ -132,7 +133,7 @@ sections:
                       fontSize: "22px"
                       formatter: EVAL:function (v) { return Math.round(v) + '%'; }
 
-      # --- Two native tiles side by side (current tier / skips) ------------
+      # --- Native tiles side by side (tier / skips / active thermostats) ---
       - type: horizontal-stack
         grid_options:
           columns: 36
@@ -152,6 +153,11 @@ sections:
             name: Poll risparmiati
             icon: mdi:leaf
             color: green
+          - type: tile
+            entity: sensor.btlegrand_service_active_thermostats
+            name: Termostati attivi
+            icon: mdi:thermostat
+            color: deep-orange
 
   # ================================================= SECTION: TODAY DYNAMICS ==
   - type: grid

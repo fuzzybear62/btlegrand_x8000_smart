@@ -1,5 +1,6 @@
-"""Host tests of the pure polling decisions (analysis §11.6, items 2-5 and 7)
-and of the 1.1 -> 1.2 Smart Energy Saving option migration.
+"""Host tests of the pure polling decisions (analysis §11.6, items 2-5 and 7),
+of the zone snapshot and end-of-day projections, and of the 1.1 -> 1.2 Smart
+Energy Saving option migration.
 
 Every interval, threshold and default comes from ``const.py`` or ``polling.py``
 (ENG-01, ENG-03): the tests choose only the scenario (zone counts, clock time,
@@ -32,9 +33,11 @@ from btlegrand_x8000.const import (
     DEFAULT_PASSIVE_MULTIPLIER,
     DEFAULT_POLLING_ALGORITHM,
     DEFAULT_UPDATE_INTERVAL,
+    ECONOMY_INTERVAL_FACTOR,
     FROZEN_BUDGET_FRACTION,
     FROZEN_BUDGET_MIN,
     LEGACY_CONF_SMART_POLLING,
+    OTHER_CALLS_MIN_ELAPSED,
     PACED_DUE_TOLERANCE,
     PASSIVE_MODES,
     POLLING_ALGORITHMS,
@@ -45,13 +48,17 @@ from btlegrand_x8000.polling import (
     auto_day_start,
     auto_in_day_switch,
     base_demand,
+    forward_projection,
     frozen_threshold,
     is_due,
     is_passive_mode,
     known_c2c_calls,
+    linear_projection,
     migrated_polling_options,
+    other_calls_ahead,
     paced_interval,
     read_weight,
+    zone_snapshot,
 )
 
 BASE = timedelta(minutes=DEFAULT_UPDATE_INTERVAL)
@@ -215,24 +222,178 @@ THRESHOLD = QUOTA * (1 + AUTO_SWITCH_MARGIN)
 
 
 def test_auto_in_day_switches_above_threshold():
-    reason = auto_in_day_switch(THRESHOLD + 1, PROJECTION_MIN_DAY_FRACTION, QUOTA, EVENING)
+    reason = auto_in_day_switch(THRESHOLD + 1, QUOTA, EVENING)
     assert reason is not None
     assert reason.startswith(AUTO_REASON_SWITCHED_PACED)
 
 
 def test_auto_in_day_stays_at_threshold():
-    assert auto_in_day_switch(THRESHOLD, PROJECTION_MIN_DAY_FRACTION, QUOTA, EVENING) is None
+    assert auto_in_day_switch(THRESHOLD, QUOTA, EVENING) is None
 
 
-def test_auto_in_day_not_before_min_day_fraction():
-    early = PROJECTION_MIN_DAY_FRACTION / 2
-    assert auto_in_day_switch(THRESHOLD * 2, early, QUOTA, DAY_START) is None
+def test_auto_in_day_has_no_day_fraction_gate():
+    """The forward demand is not an extrapolation: it may switch at 00:00."""
+    assert auto_in_day_switch(THRESHOLD * 2, QUOTA, DAY_START) is not None
 
 
 def test_auto_in_day_never_proposes_tiered():
-    """Only tiered -> paced exists inside the day: a low projection gives no
+    """Only tiered -> paced exists inside the day: a low demand gives no
     reason at all (paced goes back to tiered only at 00:00 UTC)."""
-    assert auto_in_day_switch(0, 1, QUOTA, EVENING) is None
+    assert auto_in_day_switch(0, QUOTA, EVENING) is None
+
+
+# --- zone snapshot ----------------------------------------------------------
+
+ACTIVE_MODE = "automatic"
+PASSIVE_MODE = sorted(PASSIVE_MODES)[0]
+
+
+def _modes(n_active: int, n_passive: int, n_unread: int = 0) -> list[str | None]:
+    """Last known modes of a scenario; None is a zone not read yet."""
+    return [ACTIVE_MODE] * n_active + [PASSIVE_MODE] * n_passive + [None] * n_unread
+
+
+def test_zone_snapshot_counts_classes():
+    zones = zone_snapshot(_modes(3, 4), M)
+    assert (zones.active, zones.passive, zones.unread) == (3, 4, 0)
+    assert zones.weight == read_weight(3, 4, M)
+
+
+def test_zone_snapshot_unread_weighs_as_active():
+    """A zone with no data yet is counted apart but polled (and weighed) as
+    active; a zone with data but no mode is active."""
+    zones = zone_snapshot(_modes(2, 3, 2) + [""], M)
+    assert (zones.active, zones.passive, zones.unread) == (3, 3, 2)
+    assert zones.weight == read_weight(3 + 2, 3, M)
+
+
+def test_zone_snapshot_total_counts_every_class():
+    """total (the reads per tick with no passive slow-down) is every zone."""
+    assert zone_snapshot(_modes(2, 3, 2) + [""], M).total == 3 + 3 + 2
+
+
+# --- forward projection -----------------------------------------------------
+
+# Scenario clock times: the first half hour (inside the other-calls floor),
+# midday and late evening.
+CLOCKS = [timedelta(minutes=30), timedelta(hours=12), timedelta(hours=22)]
+# Scenario other calls (commands, token, C2C) per hour elapsed.
+OTHER_PER_HOUR = 2
+
+
+def _scenario(weight: float, elapsed: timedelta) -> tuple[int, int]:
+    """(used, status reads) of a day polled at base with W since 00:00 UTC."""
+    reads = round(weight * (elapsed / BASE))
+    other = round(OTHER_PER_HOUR * elapsed / timedelta(hours=1))
+    return reads + other, reads
+
+
+@pytest.mark.parametrize("n_active, n_passive", [(7, 0), (3, 4)])
+@pytest.mark.parametrize("elapsed", CLOCKS)
+def test_forward_projection_follows_formula(n_active, n_passive, elapsed):
+    """used + W x T / tick + (used - reads) x T / max(elapsed, floor)."""
+    weight = read_weight(n_active, n_passive, M)
+    used, reads = _scenario(weight, elapsed)
+    time_left = QUOTA_DAY_LENGTH - elapsed
+    expected = (
+        used + weight * (time_left / BASE)
+        + (used - reads) * (time_left / max(elapsed, OTHER_CALLS_MIN_ELAPSED))
+    )
+    got = forward_projection(used, reads, elapsed, time_left, weight, BASE)
+    assert got == pytest.approx(expected)
+
+
+def test_forward_projection_seven_zones_over_quota_from_the_start():
+    """7 active zones at base cost 7 x 96 reads a day: over the quota already
+    at 00:30, which the linear projection cannot see (raw count then)."""
+    weight = read_weight(7, 0, M)
+    elapsed = CLOCKS[0]
+    used, reads = _scenario(weight, elapsed)
+    forward = forward_projection(
+        used, reads, elapsed, QUOTA_DAY_LENGTH - elapsed, weight, BASE
+    )
+    assert forward > QUOTA
+    assert linear_projection(used, elapsed / QUOTA_DAY_LENGTH) == used
+
+
+def test_other_calls_rate():
+    """Other calls keep their rate so far; none when all calls were reads."""
+    elapsed = timedelta(hours=12)
+    time_left = QUOTA_DAY_LENGTH - elapsed
+    assert other_calls_ahead(100, 100, elapsed, time_left) == 0
+    assert other_calls_ahead(124, 100, elapsed, time_left) == pytest.approx(24)
+
+
+def test_other_calls_rate_floor_first_minutes():
+    """Before the floor the elapsed time is the floor; zero elapsed is safe."""
+    early = OTHER_CALLS_MIN_ELAPSED / 6
+    time_left = QUOTA_DAY_LENGTH - early
+    assert other_calls_ahead(2, 0, early, time_left) == pytest.approx(
+        2 * (time_left / OTHER_CALLS_MIN_ELAPSED)
+    )
+    assert other_calls_ahead(2, 0, timedelta(0), QUOTA_DAY_LENGTH) == pytest.approx(
+        2 * (QUOTA_DAY_LENGTH / OTHER_CALLS_MIN_ELAPSED)
+    )
+
+
+def test_other_calls_never_negative():
+    """Reads counted on a day the total missed (clock step) give no negative rate."""
+    assert other_calls_ahead(10, 12, timedelta(hours=1), timedelta(hours=1)) == 0
+
+
+@pytest.mark.parametrize("elapsed", CLOCKS)
+def test_demand_at_base_vs_current_tick(elapsed):
+    """The demand at base equals the projection at base and exceeds the one at
+    a slower tick (economy) by W x T x (1/base - 1/tick)."""
+    weight = read_weight(3, 4, M)
+    used, reads = _scenario(weight, elapsed)
+    time_left = QUOTA_DAY_LENGTH - elapsed
+    slower = BASE * ECONOMY_INTERVAL_FACTOR
+    at_base = forward_projection(used, reads, elapsed, time_left, weight, BASE)
+    at_tick = forward_projection(used, reads, elapsed, time_left, weight, slower)
+    assert at_base - at_tick == pytest.approx(
+        weight * (time_left / BASE - time_left / slower)
+    )
+
+
+def test_forward_projection_frozen_has_no_reads_ahead():
+    """No tick (frozen): only the calls used and the other calls ahead."""
+    elapsed = timedelta(hours=22)
+    time_left = QUOTA_DAY_LENGTH - elapsed
+    got = forward_projection(490, 400, elapsed, time_left, read_weight(7, 0, M), None)
+    assert got == pytest.approx(490 + other_calls_ahead(490, 400, elapsed, time_left))
+
+
+def _demand_at_base(n_active: int, n_passive: int, elapsed: timedelta,
+                    used: int, reads: int) -> float:
+    weight = read_weight(n_active, n_passive, M)
+    return forward_projection(
+        used, reads, elapsed, QUOTA_DAY_LENGTH - elapsed, weight, BASE
+    )
+
+
+def test_auto_switch_fires_on_forward_demand():
+    """A 3+4 day that turns 7+0 at 01:00 UTC switches at once; staying 3+4
+    it never does (its demand at base, about 4 x 96 + other, is below)."""
+    elapsed = timedelta(hours=1)
+    used, reads = _scenario(read_weight(3, 4, M), elapsed)
+    turned_on = _demand_at_base(7, 0, elapsed, used, reads)
+    unchanged = _demand_at_base(3, 4, elapsed, used, reads)
+    at = DAY_START + elapsed
+    assert auto_in_day_switch(turned_on, QUOTA, at) is not None
+    assert auto_in_day_switch(unchanged, QUOTA, at) is None
+
+
+# --- linear projection (tiered veto input, unchanged) -----------------------
+
+@pytest.mark.parametrize(
+    "used, day_fraction",
+    [(10, PROJECTION_MIN_DAY_FRACTION / 2), (250, 0.5), (480, 22 / 24), (0, 1.0)],
+)
+def test_linear_projection_unchanged(used, day_fraction):
+    """Same values as the coordinator's former projected_daily_calls."""
+    before = used if day_fraction < PROJECTION_MIN_DAY_FRACTION else round(used / day_fraction)
+    assert linear_projection(used, day_fraction) == before
 
 
 # --- item 7 (pure part): the tick Cool Down recovery restores --------------

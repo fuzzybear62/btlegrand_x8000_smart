@@ -39,13 +39,13 @@ Coordinator data shape (flat): `{ topology_id: <chronothermostat dict>, ... }`.
 | `__init__.py` | 467 | setup/unload, C2C subscription (+ background retry on transient failure; one-time cleanup of the 1.5.18–1.5.19 repair issue), webhook registration |
 | `cloud_session.py` | 54 | `async_get_cloud_session` — the one cookie-less aiohttp session for every Legrand cloud call |
 | `auth.py` | 230 | OAuth code exchange + token refresh (cookie-less cloud session) |
-| `api.py` | 872 | `X8000Api` — HTTP, rate-limit/401 handling, usage Store |
-| `coordinator.py` | 1174 | `X8000Coordinator` — adaptive polling (tiered / paced / auto), cool-down, webhook merge, UI notifications, command errors |
-| `polling.py` | 159 | Pure decisions of the polling algorithms (paced tick, due rule, auto choice, demand at base); no HA import, host-tested in `tests/` |
+| `api.py` | 1035 | `X8000Api` — HTTP, rate-limit/401 handling, usage Store |
+| `coordinator.py` | 1216 | `X8000Coordinator` — adaptive polling (tiered / paced / auto), cool-down, webhook merge, UI notifications, command errors |
+| `polling.py` | 234 | Pure decisions of the polling algorithms (paced tick, due rule, auto choice, demand at base, zone snapshot, linear and forward projections); no HA import, host-tested in `tests/` |
 | `webhook.py` | 99 | `X8000WebhookHandler` — validates push, fans out to coordinators |
 | `config_flow.py` | 960 | 3-step user flow (creds → auth code → select thermostats) + reconfigure menu (external URL / renew credentials) |
 | `climate.py` | 498 | `X8000Climate` — the thermostat entity |
-| `sensor.py` | 803 | 7 per-device sensors + singleton diagnostics (API count, skips, polling tier, projected calls, token expiry) |
+| `sensor.py` | 934 | 7 per-device sensors + singleton diagnostics (API count, skips, polling tier, projected calls, active thermostats, token expiry) |
 | `binary_sensor.py` | 88 | `X8000AuthProblemBinarySensor` — auth-health (PROBLEM) |
 | `select.py` | 454 | Program + Boost select entities; Smart Energy Saving (service device) |
 | `number.py` | 338 | 5 CONFIG numbers (interval, cool-down, debounce, quota, passive multiplier) |
@@ -85,8 +85,10 @@ switch, button.
   Polling Tier enum); `PASSIVE_MODES`; `AUTO_DAY_HYSTERESIS` (0.05, day-start
   band), `AUTO_SWITCH_MARGIN` (0.10, in-day switch), `PACED_DUE_TOLERANCE`
   (0.5 tick), each with its range comment; `AUTO_REASON_*` codes.
-- `PROJECTION_MIN_DAY_FRACTION` (0.04) — below this the projected-calls sensor
-  reports the raw count instead of a noisy extrapolation.
+- `PROJECTION_MIN_DAY_FRACTION` (0.04) — below this the linear projection
+  (tiered veto input) reports the raw count instead of a noisy extrapolation.
+  `OTHER_CALLS_MIN_ELAPSED` (= quota day × that fraction) — floor of the
+  elapsed time in the forward projection's other-calls rate.
 - C2C retry: `C2C_RETRY_DELAYS` (backoff, s) and `C2C_SLOW_RETRY` (6 h, then
   forever until success/unload; empirical within 1–24 h, see the comment).
   `C2C_UNAVAILABLE_STATUS` (404: C2C not available for the account → straight
@@ -183,7 +185,7 @@ switch, button.
   restored with a date reset (`_load_usage_data`). The day is the **quota day,
   00:00 UTC** (Legrand's reset, user observation; not in Legrand's public docs):
   module helpers `quota_day_start()` / `quota_day()` (with `const.QUOTA_DAY_LENGTH`,
-  where the source of the reset time is noted), used by `_check_quota_day_reset` and by `coordinator.projected_daily_calls`. Reset
+  where the source of the reset time is noted), used by `_check_quota_day_reset` and by the coordinator's projections. Reset
   rule: only a later quota day resets; a stored date ahead of the UTC day (an
   upgrade from ≤ 1.5.19, which stored the local date, between local midnight and
   00:00 UTC) keeps its stats and is re-dated to today.
@@ -193,6 +195,10 @@ switch, button.
   total + offset; `add_base_demand`), `yesterday_base_demand` (set at the
   quota-day rollover only when the day ended was yesterday, else None) and
   `auto_state` `{"day", "algorithm", "reason"}` (`set_auto_state`).
+  `usage_stats["status_reads"]` (`STATUS_READS_KEY`, `status_read_count`,
+  `add_status_reads`): calls spent by status reads today, counted by the
+  coordinator's `_read_status`; reset with the counters. No minor bump: a new
+  key of the free `stats` dict, read with a default (0).
   `ensure_quota_day()` rolls the day before paced/auto read the counters.
 - Request loop status handling: 401 → locked refresh **at most once per
   request**, then one retry; a second 401 raises `AuthBrokenError`
@@ -256,13 +262,27 @@ Polling algorithm: `polling_algorithm` (the option, the only stored one;
 `c2c_slow_retry_plan` (set by `__init__._schedule_c2c_retry`).
 
 Key methods:
-- `projected_daily_calls` (property) — `call_count / day_fraction` (UTC quota day, `api.quota_day_start`);
-  returns the raw count before `PROJECTION_MIN_DAY_FRACTION`. Backs the
-  *Projected Daily Calls* diagnostic sensor.
+- `zones` — the `polling.ZoneSnapshot` (active, passive, unread, weight W) from
+  the last known modes (`_zone_snapshot`); the one count (ENG-01). Refreshed at
+  the start of every cycle and in the `async_update_listeners` override, which
+  runs after a cycle stores its data, on `async_set_updated_data` (webhook) and
+  from `notify_listeners_only` (commands, after `apply_optimistic` patched the
+  mode). Read by paced, the demand accumulator, the projections and the
+  *Active Thermostats* sensor.
+- `linear_projected_calls` (property) — `polling.linear_projection`:
+  `call_count / day_fraction`, raw count before `PROJECTION_MIN_DAY_FRACTION`.
+  The tiered veto's input; the `linear_projection` attribute.
+- `projected_daily_calls` (property) — `polling.forward_projection` at the
+  current pace: used + W × T / tick + other calls ahead (rate of
+  `call_count − status_read_count`). No reads while frozen; every zone at each
+  tick when smart polling is off or in Cool Down. Backs the *Projected Daily
+  Calls* state; `demand_at_base` (tick = base) is auto's in-day input;
+  `projected_over_budget` (state > quota) is the sensor's `over_budget`.
 - `_async_update_data:` (adaptive poll loop):
   - algorithm — `_resolve_algorithm` (tiered option: tiered, no other work;
     paced; auto: `polling.auto_day_start` once per quota day, then
-    `polling.auto_in_day_switch` tiered → paced only), then
+    `polling.auto_in_day_switch` tiered → paced only, on the forward demand
+    at base, no day-fraction gate), then
     `_account_base_demand` (W × elapsed / base; `_read_status` takes the
     status reads' real calls back out). Leaving paced restores the base tick.
   - paced — `_paced_cycle`: `polling.paced_interval` with the C2C slow retries
@@ -273,7 +293,7 @@ Key methods:
   - budget net (tiered) — if smart polling, derive tier from
     `remaining = daily_api_quota - call_count`: **frozen** (< `FROZEN` floor →
     skip all scheduled polls, rely on free webhooks), then a **pacing veto**
-    (`on_track = projected_daily_calls < quota` → stay Normal; relaxation only,
+    (`on_track = linear_projected_calls < quota` → stay Normal; relaxation only,
     never applied to frozen), then **survival**, **economy**, **normal**.
     Thresholds are quota fractions, active intervals are
     `normal_interval × factor`, passive = `active × passive_multiplier`.
@@ -399,11 +419,14 @@ Key methods:
   LTS-enabled), Mode (`MODE_MAP`), Status (`X8000LoadStateSensor`,
   `LOAD_STATE_MAP`), BoostTimeRemaining (0 when inactive), Program,
   `X8000DeviceApiCountSensor`.
-- Singletons: `X8000GlobalApiCountSensor` (`:514`, `TOTAL_INCREASING`,
+- Singletons: `X8000GlobalApiCountSensor` (`:524`, `TOTAL_INCREASING`,
   DIAGNOSTIC, listens to every coordinator tick), `X8000SkippedPollsSensor`
-  (`:568`), `X8000TokenExpirySensor` (`:620`), `X8000PollingTierSensor`
-  (`:684`), `X8000ProjectedCallsSensor` (`:749`).
-- `X8000DeviceApiCountSensor.native_value:811` →
+  (`:578`), `X8000TokenExpirySensor` (`:630`), `X8000PollingTierSensor`
+  (`:694`), `X8000ProjectedCallsSensor` (`:777`, state = forward projection;
+  attributes `linear_projection`, `demand_at_base`, `daily_quota`,
+  `over_budget`), `X8000ActiveThermostatsSensor` (`:846`, `MEASUREMENT`,
+  state = `zones.active`; attributes `passive`, `unread`, `read_weight`).
+- `X8000DeviceApiCountSensor.native_value:933` →
   `api.usage_stats.get(topology_id, 0)`.
 
 ### binary_sensor.py (`binary_sensor.py`)

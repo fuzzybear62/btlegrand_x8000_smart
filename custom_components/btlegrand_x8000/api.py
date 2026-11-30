@@ -211,6 +211,13 @@ STORAGE_MINOR_VERSION = 2
 # total calls + this offset (the coordinator adds W x elapsed / base each cycle
 # and subtracts the calls its status reads spent). Reset with the counters.
 BASE_DEMAND_OFFSET_KEY = "base_demand_offset"
+# usage_stats key of the calls spent by status reads this quota day (retries
+# included), counted by the coordinator; the forward projection takes them out
+# of the total to get the rate of the other calls. Reset with the counters.
+# Not a store shape change (no minor bump, ENG-12): "stats" is a free dict
+# (it already holds one key per device id) and every key is read with a
+# default, so 1.2 data without it reads 0 and older code keeps it untouched.
+STATUS_READS_KEY = "status_reads"
 SAVE_DELAY = 60  # Seconds to wait before writing to disk (Debounce)
 
 class _UsageStore(Store):
@@ -444,6 +451,18 @@ class X8000Api:
         """Add to the demand accumulator (negative for calls spent by status reads)."""
         self.usage_stats[BASE_DEMAND_OFFSET_KEY] = (
             self.usage_stats.get(BASE_DEMAND_OFFSET_KEY, 0.0) + delta
+        )
+        self._save_usage_data()
+
+    @property
+    def status_read_count(self) -> int:
+        """Calls spent by status reads this quota day (persisted, resets at 00:00 UTC)."""
+        return self.usage_stats.get(STATUS_READS_KEY, 0)
+
+    def add_status_reads(self, calls: int) -> None:
+        """Count calls spent by status reads (the coordinator's _read_status)."""
+        self.usage_stats[STATUS_READS_KEY] = (
+            self.usage_stats.get(STATUS_READS_KEY, 0) + calls
         )
         self._save_usage_data()
 

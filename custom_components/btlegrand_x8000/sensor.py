@@ -24,7 +24,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from .const import ALGORITHM_AUTO, DOMAIN, TIER_STATES
+from .const import ALGORITHM_AUTO, DOMAIN, READ_WEIGHT_DISPLAY_DECIMALS, TIER_STATES
 from .coordinator import X8000Coordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -116,6 +116,7 @@ async def async_setup_entry(
     # Smart-polling effectiveness diagnostics.
     entities.append(X8000PollingTierSensor(coordinator))
     entities.append(X8000ProjectedCallsSensor(coordinator))
+    entities.append(X8000ActiveThermostatsSensor(coordinator))
     # Auth health: when the token expires / next proactive refresh is due.
     entities.append(X8000TokenExpirySensor(coordinator))
 
@@ -777,9 +778,12 @@ class X8000ProjectedCallsSensor(CoordinatorEntity, SensorEntity):
     """
     Diagnostic sensor projecting total API calls by the quota reset (00:00 UTC).
 
-    Extrapolates the quota day's usage over its elapsed fraction. Compared to
+    State: the coordinator's forward projection at the current pace (calls
+    used + reads ahead at the tick in use + other calls ahead). Compared to
     the Daily API Quota it answers the core question: are we on track to stay
     within budget? A value above the quota means the current pace is too fast.
+    Attributes add the linear extrapolation (the tiered veto's input) and the
+    demand at base (auto's input). Every figure comes from the coordinator.
     """
 
     _attr_icon = "mdi:chart-line"
@@ -816,11 +820,13 @@ class X8000ProjectedCallsSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
-        """Expose the budget and whether the projection exceeds it."""
+        """Expose the other projections, the budget and whether the state exceeds it."""
         quota = self.coordinator.daily_api_quota
         return {
+            "linear_projection": self.coordinator.linear_projected_calls,
+            "demand_at_base": self.coordinator.demand_at_base,
             "daily_quota": quota,
-            "over_budget": self.coordinator.projected_daily_calls > quota,
+            "over_budget": self.coordinator.projected_over_budget,
         }
 
     @callback
@@ -835,6 +841,65 @@ class X8000ProjectedCallsSensor(CoordinatorEntity, SensorEntity):
     def _handle_coordinator_update(self) -> None:
         """Standard update handler."""
         self._async_handle_any_update()
+
+
+class X8000ActiveThermostatsSensor(CoordinatorEntity, SensorEntity):
+    """Diagnostic sensor: thermostats polled as active, from the coordinator's zone snapshot.
+
+    State: zones whose last known mode is active. Attributes: passive zones
+    (off / antifrost), unread zones (no data yet, polled as active) and the
+    read weight W the polling algorithms use. Modes come from the last read
+    or push, so a passive zone turned on outside HA is counted at its next read.
+    """
+
+    _attr_icon = "mdi:thermostat"
+    _attr_name = "Active Thermostats"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "thermostats"
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator: X8000Coordinator):
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{DOMAIN}_active_thermostats_{coordinator.entry.entry_id}"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Link to the Cloud Service device."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self.coordinator.entry.entry_id)},
+            name="BtLegrand Service",
+            manufacturer="BtLegrand",
+            model="API Gateway",
+            entry_type=DeviceEntryType.SERVICE,
+        )
+
+    @property
+    def available(self) -> bool:
+        """Always available."""
+        return True
+
+    @property
+    def native_value(self) -> int:
+        """Return the zones polled as active."""
+        return self.coordinator.zones.active
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        """Expose the passive and unread zones and the read weight W."""
+        zones = self.coordinator.zones
+        return {
+            "passive": zones.passive,
+            "unread": zones.unread,
+            "read_weight": round(zones.weight, READ_WEIGHT_DISPLAY_DECIMALS),
+        }
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Write the state after every coordinator update (cycle, webhook, command)."""
+        # No try/except: DataUpdateCoordinator.async_update_listeners already
+        # catches and logs an error raised by one listener (see above).
+        self.async_write_ha_state()
 
 
 class X8000DeviceApiCountSensor(CoordinatorEntity, SensorEntity):
