@@ -3,6 +3,15 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- *Paced* reserves the calls that are not status reads still due today
+  (commands, token, C2C): the budget it spreads is quota − calls used − the
+  larger of the scheduled C2C slow retries and the other calls at today's rate.
+  A Paced day now ends on the quota instead of slightly above it, and
+  *Projected Daily Calls* in Paced sits at about the quota.
+
 ## [1.6.1] - 2026-11-30
 
 ### Added

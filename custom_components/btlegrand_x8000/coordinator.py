@@ -88,7 +88,9 @@ from .polling import (
     is_passive_mode,
     known_c2c_calls,
     linear_projection,
+    other_calls_ahead,
     paced_interval,
+    paced_reserve,
     zone_snapshot,
 )
 
@@ -333,7 +335,9 @@ class X8000Coordinator(DataUpdateCoordinator):
         """Compute the paced tick; return (frozen, active, passive interval, remaining).
 
         I = max(base, W x T / B), with T the time to 00:00 UTC and B the quota
-        minus the calls used and the scheduled C2C slow retries left today.
+        minus the calls used and the reserve for the non-read calls left today
+        (polling.paced_reserve: the scheduled C2C slow retries or the other
+        calls at today's rate, whichever is larger).
         Frozen when the remaining calls fall below the common floor or no
         budget is left; the tick then stays at base (frozen cycles cost no call).
         Sets update_interval (applies from the next tick) unless in Cool Down.
@@ -347,24 +351,26 @@ class X8000Coordinator(DataUpdateCoordinator):
             plan[0] if plan else None, plan[1] if plan else 0,
             day_end, timedelta(seconds=C2C_SLOW_RETRY),
         )
+        reserve = paced_reserve(known, self._other_calls_ahead(now))
         interval = paced_interval(
-            self.normal_interval, day_end - now, self.zones.weight, quota, used, known
+            self.normal_interval, day_end - now, self.zones.weight, quota, used, reserve
         )
         frozen = remaining < frozen_threshold(quota) or interval is None
         if frozen:
             tick = self.normal_interval
             self.current_tier = TIER_FROZEN
             _LOGGER.warning(
-                "API BUDGET EXHAUSTED (%d left, %d reserved for C2C retries). Freezing "
+                "API BUDGET EXHAUSTED (%d left, %d reserved for other calls). Freezing "
                 "scheduled polling until the quota reset at 00:00 UTC; relying on webhook push.",
-                remaining, known,
+                remaining, round(reserve),
             )
         else:
             tick = interval
             self.current_tier = TIER_PACED
             _LOGGER.debug(
-                "Paced polling: tick %.1f min (%d left, %d C2C retries due)",
-                tick.total_seconds() / 60, remaining, known,
+                "Paced polling: tick %.1f min (%d left, %d reserved for other calls, "
+                "%d C2C retries due)",
+                tick.total_seconds() / 60, remaining, round(reserve), known,
             )
         self._paced_interval = tick
         if not self.in_cool_down:
@@ -1033,6 +1039,18 @@ class X8000Coordinator(DataUpdateCoordinator):
         return forward_projection(
             self.api.call_count, self.api.status_read_count,
             now - day_start, day_start + QUOTA_DAY_LENGTH - now, weight, tick,
+        )
+
+    def _other_calls_ahead(self, now) -> float:
+        """Non-read calls expected until 00:00 UTC (paced reserve input).
+
+        Same inputs as _forward, so the paced reserve and the projections share
+        one estimate (polling.other_calls_ahead, ENG-01).
+        """
+        day_start = quota_day_start(now)
+        return other_calls_ahead(
+            self.api.call_count, self.api.status_read_count,
+            now - day_start, day_start + QUOTA_DAY_LENGTH - now,
         )
 
     def _demand_at_base(self, now) -> float:

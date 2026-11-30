@@ -383,7 +383,11 @@ which is the behaviour described above; *Off* disables the adaptive polling).
   lasts until the 00:00 UTC reset:
   `I = max(base, W × T / B)`, where `T` is the time left to 00:00 UTC,
   `W = active zones + passive zones / M` (the current mode mix) and
-  `B = quota − calls used − scheduled C2C slow retries left today`. Passive zones are
+  `B = quota − calls used − reserve`. The *reserve* keeps aside the calls that are
+  not status reads still due today: the larger of the scheduled C2C slow retries and
+  the *other calls ahead* of **Projected Daily Calls** (commands, token, C2C at
+  today's rate; the larger, not the sum, because that rate already holds the C2C
+  calls made so far). So a Paced day ends on the quota, not above it. Passive zones are
   read every `M`-th tick. There are no Economy / Survival tiers: a command or a
   retry raises `I` a little for the rest of the day. The Frozen floor is the same as
   Tiered's (and `B ≤ 0` freezes too). The tick is never shorter than the Update
@@ -576,6 +580,10 @@ are switched on or off, instead of waiting for the calls to pile up. Attributes:
 - `demand_at_base` — the same forward projection with `tick` = Update Interval:
   the input of Auto's in-day switch;
 - `daily_quota`, and `over_budget` (`true` when the state exceeds the quota).
+
+In Paced the state sits at about the quota: Paced plans its reads on the budget left
+after the other calls ahead, so reads ahead + other calls ahead fill it exactly (a
+little below when the scheduled C2C retries are the larger reserve).
 > *Example @ defaults (base 15 min, multiplier 4).* 3 active + 4 off zones,
 > `W = 3 + 4/4 = 4`, at 12:00 UTC with 216 calls used (192 reads + 24 other): projected
 > `216 + 4 × 48 + 24 = 432`, the same as the linear `216 ÷ 0.5`. Switch all 7 zones on

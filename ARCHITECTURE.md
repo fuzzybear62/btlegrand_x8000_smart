@@ -285,8 +285,11 @@ Key methods:
     at base, no day-fraction gate), then
     `_account_base_demand` (W × elapsed / base; `_read_status` takes the
     status reads' real calls back out). Leaving paced restores the base tick.
-  - paced — `_paced_cycle`: `polling.paced_interval` with the C2C slow retries
-    left today (`polling.known_c2c_calls`), frozen floor shared
+  - paced — `_paced_cycle`: `polling.paced_interval` on `quota − used −
+    reserve`, reserve = `polling.paced_reserve` = max(C2C slow retries left
+    today `polling.known_c2c_calls`, other calls ahead `polling.other_calls_ahead`
+    via `_other_calls_ahead`, the same estimate as the forward projection),
+    frozen floor shared
     (`polling.frozen_threshold`), `update_interval` = the tick (not in Cool
     Down); zones due by `polling.is_due`. Cool Down recovery restores the tick
     of the algorithm in use (`_interval_after_cool_down`).

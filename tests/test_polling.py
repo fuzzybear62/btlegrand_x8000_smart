@@ -57,6 +57,7 @@ from btlegrand_x8000.polling import (
     migrated_polling_options,
     other_calls_ahead,
     paced_interval,
+    paced_reserve,
     read_weight,
     zone_snapshot,
 )
@@ -71,9 +72,9 @@ RETRY_PERIOD = timedelta(seconds=C2C_SLOW_RETRY)
 EVENING = DAY_START + timedelta(hours=20)
 
 
-def _expected_tick(weight: float, now: datetime, used: int, known: int = 0) -> timedelta:
+def _expected_tick(weight: float, now: datetime, used: int, reserve: float = 0) -> timedelta:
     """The documented formula I = max(base, W x T / B) for the scenario."""
-    budget = QUOTA - used - known
+    budget = QUOTA - used - reserve
     return max(BASE, (DAY_END - now) * (weight / budget))
 
 
@@ -169,10 +170,85 @@ def test_frozen_threshold_shared_value():
 
 @pytest.mark.parametrize("used_over", [0, 1])
 def test_paced_no_budget_freezes(used_over):
-    """B <= 0 (used plus known C2C calls reach the quota) -> None = frozen."""
+    """B <= 0 (used plus the reserve reach the quota) -> None = frozen."""
     known = known_c2c_calls(EVENING, 1, DAY_END, RETRY_PERIOD)
     used = QUOTA - known + used_over
     assert paced_interval(BASE, DAY_END - EVENING, 1, QUOTA, used, known) is None
+
+
+# --- D2 (30-11): paced reserves the non-read calls ahead -------------------
+
+def test_paced_reserve_is_the_larger_estimate():
+    """max(known C2C, other ahead): the rate already holds past C2C calls."""
+    assert paced_reserve(4, 27.0) == 27.0
+    assert paced_reserve(8, 3.0) == 8
+    assert paced_reserve(0, 0.0) == 0
+
+
+# Field figures 30-11 (paced): quota 500, 397 used, ~10.4 h to 00:00 UTC,
+# tick 38.89 min with the whole remaining budget; other calls ahead ~27.
+FIELD_NOW = DAY_START + timedelta(hours=13, minutes=36)
+FIELD_USED = 397
+FIELD_STATUS_READS = 362
+FIELD_WEIGHT = 6.42
+
+
+def _field_projection(reserve: float) -> float:
+    """Forward projection at the field point with paced planned on ``reserve``."""
+    tick = paced_interval(
+        BASE, DAY_END - FIELD_NOW, FIELD_WEIGHT, QUOTA, FIELD_USED, reserve
+    )
+    return forward_projection(
+        FIELD_USED, FIELD_STATUS_READS, FIELD_NOW - DAY_START,
+        DAY_END - FIELD_NOW, FIELD_WEIGHT, tick,
+    )
+
+
+def test_paced_projection_lands_on_quota_with_reserve():
+    """Bug 30-11: planned on the whole budget, paced projected quota + other calls."""
+    other = other_calls_ahead(
+        FIELD_USED, FIELD_STATUS_READS, FIELD_NOW - DAY_START, DAY_END - FIELD_NOW
+    )
+    assert other > 0
+    assert _field_projection(0) == pytest.approx(QUOTA + other)
+    assert _field_projection(paced_reserve(0, other)) == pytest.approx(QUOTA)
+
+
+def _paced_day(weight: int, other_per_hour: int, reserve_on: bool) -> int:
+    """Calls at 00:00 UTC of a simulated paced day.
+
+    Each tick reads ``weight`` zones (unless frozen) and the other calls arrive
+    at a steady rate, counted as whole calls as they happen.
+    """
+    now, used, reads = DAY_START, 0, 0
+    while now < DAY_END:
+        other_ahead = other_calls_ahead(used, reads, now - DAY_START, DAY_END - now)
+        reserve = paced_reserve(0, other_ahead) if reserve_on else 0
+        tick = paced_interval(BASE, DAY_END - now, weight, QUOTA, used, reserve)
+        if tick is None or QUOTA - used < frozen_threshold(QUOTA):
+            tick = BASE
+        else:
+            used += weight
+            reads += weight
+        now = min(now + tick, DAY_END)
+        other_so_far = int(other_per_hour * ((now - DAY_START) / timedelta(hours=1)))
+        used = reads + other_so_far
+    return used
+
+
+@pytest.mark.parametrize("weight, other_per_hour", [(5, 10), (7, 6), (7, 10), (10, 10)])
+def test_paced_day_ends_within_quota_with_other_calls(weight, other_per_hour):
+    """With the reserve a heavy paced day ends on the quota, not above it.
+
+    Without it the overshoot grows with the other calls; with it only the
+    granularity of the last read batch is left (at most one tick of reads,
+    as the frozen floor can be smaller than W).
+    """
+    without = _paced_day(weight, other_per_hour, reserve_on=False)
+    with_reserve = _paced_day(weight, other_per_hour, reserve_on=True)
+    assert without > QUOTA + weight
+    assert with_reserve < without
+    assert with_reserve <= QUOTA + weight
 
 
 # --- item 4: auto at the day start ----------------------------------------

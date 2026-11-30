@@ -143,21 +143,35 @@ def known_c2c_calls(
     return plants * math.ceil((day_end - next_retry) / retry_period)
 
 
+def paced_reserve(known_c2c: float, other_ahead: float) -> float:
+    """Calls paced keeps aside for non-read calls until 00:00 UTC.
+
+    max(known C2C slow retries, other calls ahead at today's rate). The rate
+    of other_calls_ahead already includes the C2C calls made so far today, so
+    adding the scheduled retries on top would count them twice while they keep
+    failing; the max still covers retries that started only recently (the rate
+    has not caught up yet), as the scheduled ones are certain. Paced recomputes
+    every cycle, so any residual error is corrected at the next tick.
+    """
+    return max(known_c2c, other_ahead)
+
+
 def paced_interval(
     base: timedelta,
     time_left: timedelta,
     weight: float,
     quota: float,
     used: float,
-    known: float,
+    reserve: float,
 ) -> timedelta | None:
-    """Paced tick: I = max(base, W x T / B), B = quota - used - known.
+    """Paced tick: I = max(base, W x T / B), B = quota - used - reserve.
 
-    Returns None when no budget is left for polling (B <= 0): the caller then
-    freezes, as the frozen floor does. The reserve is 0 (user decision 30-11):
-    the pace corrects itself after every command and frozen guards the end.
+    ``reserve`` is paced_reserve: the non-read calls expected until 00:00 UTC
+    (user decision D2 30-11), so reads ahead + other calls ahead end on the
+    quota, not above it. Returns None when no budget is left for polling
+    (B <= 0): the caller then freezes, as the frozen floor does.
     """
-    budget = quota - used - known
+    budget = quota - used - reserve
     if budget <= 0:
         return None
     return max(base, time_left * (weight / budget))
