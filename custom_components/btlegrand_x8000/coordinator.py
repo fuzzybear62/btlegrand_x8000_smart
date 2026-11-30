@@ -1045,7 +1045,10 @@ class X8000Coordinator(DataUpdateCoordinator):
         """Non-read calls expected until 00:00 UTC (paced reserve input).
 
         Same inputs as _forward, so the paced reserve and the projections share
-        one estimate (polling.other_calls_ahead, ENG-01).
+        one estimate (polling.other_calls_ahead, ENG-01). On a quota day whose
+        status reads were not counted from 00:00 UTC (the upgrade day,
+        api.status_read_count None) it is 0: the reserve is the known C2C
+        retries and the projections leave the other calls out.
         """
         day_start = quota_day_start(now)
         return other_calls_ahead(

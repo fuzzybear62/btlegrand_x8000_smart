@@ -43,11 +43,14 @@ from btlegrand_x8000.const import (
     POLLING_ALGORITHMS,
     PROJECTION_MIN_DAY_FRACTION,
     QUOTA_DAY_LENGTH,
+    STATUS_READS_FULL_DAY_KEY,
+    STATUS_READS_KEY,
 )
 from btlegrand_x8000.polling import (
     auto_day_start,
     auto_in_day_switch,
     base_demand,
+    counted_status_reads,
     forward_projection,
     frozen_threshold,
     is_due,
@@ -55,6 +58,7 @@ from btlegrand_x8000.polling import (
     known_c2c_calls,
     linear_projection,
     migrated_polling_options,
+    new_day_usage_stats,
     other_calls_ahead,
     paced_interval,
     paced_reserve,
@@ -250,6 +254,85 @@ def test_paced_day_ends_within_quota_with_other_calls(weight, other_per_hour):
     assert with_reserve < without
     assert with_reserve <= QUOTA + weight
 
+
+
+# Upgrade day 30-11 (D1 reopened): 1.6.x started counting status reads at the
+# upgrade, mid quota day, so total - status reads held every earlier read.
+# Field: quota 500, 90 calls left; the reads made before the upgrade (~385)
+# were missing from status_reads, so the other calls ahead read ~264 > 90.
+UPGRADE_USED = QUOTA - 90
+UPGRADE_STATUS_READS = UPGRADE_USED - 385
+
+
+def _stats_from_disk(stats: dict) -> dict:
+    """The stats dict as a restart restores it (JSON store, kept as-is same day)."""
+    return json.loads(json.dumps(stats))
+
+
+def test_reset_stats_carry_the_full_day_marker():
+    """Every reset starts total and status reads together: the day is fully counted."""
+    stats = new_day_usage_stats()
+    assert stats["total"] == 0
+    assert counted_status_reads(stats) == 0
+
+
+def test_upgrade_day_stats_are_not_fully_counted():
+    """Stats of a day begun before 1.6.1 (no marker) give an unknown count."""
+    stats = {"total": UPGRADE_USED, STATUS_READS_KEY: UPGRADE_STATUS_READS}
+    assert counted_status_reads(stats) is None
+    assert other_calls_ahead(
+        UPGRADE_USED, None, FIELD_NOW - DAY_START, DAY_END - FIELD_NOW
+    ) == 0
+
+
+def test_restart_mid_day_keeps_the_marker():
+    """A restart restores the same-day stats with the marker and the count."""
+    stats = new_day_usage_stats()
+    stats["total"] = FIELD_USED
+    stats[STATUS_READS_KEY] = FIELD_STATUS_READS
+    restored = _stats_from_disk(stats)
+    assert restored[STATUS_READS_FULL_DAY_KEY] is True
+    assert counted_status_reads(restored) == FIELD_STATUS_READS
+
+
+@pytest.mark.parametrize("known_c2c", [0, 8])
+def test_upgrade_day_paced_not_frozen_reserve_is_known(known_c2c):
+    """Bug 30-11: with 90 calls left paced froze on the upgrade day; now it plans.
+
+    The other calls ahead are unknown, so the reserve is the known C2C retries
+    (1.6.1 behaviour) and the budget is quota - used - known.
+    """
+    elapsed, time_left = FIELD_NOW - DAY_START, DAY_END - FIELD_NOW
+    stats = {"total": UPGRADE_USED, STATUS_READS_KEY: UPGRADE_STATUS_READS}
+    raw = other_calls_ahead(UPGRADE_USED, UPGRADE_STATUS_READS, elapsed, time_left)
+    assert QUOTA - UPGRADE_USED - paced_reserve(known_c2c, raw) <= 0  # 1.6.2: frozen
+    other = other_calls_ahead(
+        UPGRADE_USED, counted_status_reads(stats), elapsed, time_left
+    )
+    reserve = paced_reserve(known_c2c, other)
+    assert reserve == known_c2c
+    tick = paced_interval(BASE, time_left, FIELD_WEIGHT, QUOTA, UPGRADE_USED, reserve)
+    assert tick is not None
+    assert QUOTA - UPGRADE_USED >= frozen_threshold(QUOTA)
+    assert forward_projection(
+        UPGRADE_USED, None, elapsed, time_left, FIELD_WEIGHT, tick
+    ) == pytest.approx(UPGRADE_USED + FIELD_WEIGHT * (time_left / tick))
+
+
+def test_full_day_keeps_the_d2_reserve():
+    """A fully counted day keeps D2: reserve = other calls ahead at today's rate."""
+    elapsed, time_left = FIELD_NOW - DAY_START, DAY_END - FIELD_NOW
+    stats = new_day_usage_stats()
+    stats["total"] = FIELD_USED
+    stats[STATUS_READS_KEY] = FIELD_STATUS_READS
+    counted = counted_status_reads(stats)
+    assert counted == FIELD_STATUS_READS
+    other = other_calls_ahead(FIELD_USED, counted, elapsed, time_left)
+    assert other == pytest.approx(
+        (FIELD_USED - FIELD_STATUS_READS) * (time_left / elapsed)
+    )
+    assert paced_reserve(0, other) == other
+    assert _field_projection(paced_reserve(0, other)) == pytest.approx(QUOTA)
 
 # --- item 4: auto at the day start ----------------------------------------
 

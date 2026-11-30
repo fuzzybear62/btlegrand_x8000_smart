@@ -181,6 +181,23 @@ QUOTA_DAY_LENGTH = timedelta(days=1)
 # calls, over the floor to ~50. It also keeps a zero elapsed (the first instant
 # of the quota day) from dividing by zero.
 OTHER_CALLS_MIN_ELAPSED = QUOTA_DAY_LENGTH * PROJECTION_MIN_DAY_FRACTION
+# Keys of the usage store's daily "stats" dict (api.py) read by the pure
+# helpers in polling.py, so they live here rather than in api.py (ENG-01).
+# STATUS_READS_KEY: calls spent by status reads this quota day (retries
+# included), counted by the coordinator; the forward projection takes them out
+# of the total to get the rate of the other calls. Reset with the counters.
+STATUS_READS_KEY = "status_reads"
+# STATUS_READS_FULL_DAY_KEY: True when status reads have been counted since
+# the start of the quota day, i.e. the stats dict was created by a reset (00:00
+# UTC, a finished stored day, or a fresh store), when call_count and
+# status_reads start together. Absent on a day begun by code that did not
+# count status reads (the 1.6.1/1.6.2 upgrade day): call_count - status_reads
+# then holds every read made before the upgrade, so the other-calls estimate
+# is unknown for that day (polling.counted_status_reads).
+# Neither key is a store shape change (no minor bump, ENG-12): "stats" is a
+# free dict (it already holds one key per device id) read with defaults, and
+# older code keeps unknown keys untouched.
+STATUS_READS_FULL_DAY_KEY = "status_reads_full_day"
 
 # Decimals of the read weight W shown by the Active Thermostats sensor
 # (presentation only; the coordinator keeps the exact value). Empirical, chosen

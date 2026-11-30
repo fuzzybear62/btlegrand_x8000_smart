@@ -197,8 +197,14 @@ switch, button.
   `auto_state` `{"day", "algorithm", "reason"}` (`set_auto_state`).
   `usage_stats["status_reads"]` (`STATUS_READS_KEY`, `status_read_count`,
   `add_status_reads`): calls spent by status reads today, counted by the
-  coordinator's `_read_status`; reset with the counters. No minor bump: a new
-  key of the free `stats` dict, read with a default (0).
+  coordinator's `_read_status`; reset with the counters. Every reset (00:00
+  UTC, a finished stored day, a fresh store) builds the dict with
+  `polling.new_day_usage_stats`, which sets `usage_stats["status_reads_full_day"]`
+  (`STATUS_READS_FULL_DAY_KEY`); a same-day restart restores it with the stats.
+  `status_read_count` (`polling.counted_status_reads`) is None without it (the
+  upgrade day, when reads before the upgrade were not counted). Both keys live
+  in `const.py` (read by the pure helpers). No minor bump: new keys of the free
+  `stats` dict, read with a default.
   `ensure_quota_day()` rolls the day before paced/auto read the counters.
 - Request loop status handling: 401 → locked refresh **at most once per
   request**, then one retry; a second 401 raises `AuthBrokenError`
@@ -274,7 +280,8 @@ Key methods:
   The tiered veto's input; the `linear_projection` attribute.
 - `projected_daily_calls` (property) — `polling.forward_projection` at the
   current pace: used + W × T / tick + other calls ahead (rate of
-  `call_count − status_read_count`). No reads while frozen; every zone at each
+  `call_count − status_read_count`; 0 when `status_read_count` is None, the
+  upgrade day). No reads while frozen; every zone at each
   tick when smart polling is off or in Cool Down. Backs the *Projected Daily
   Calls* state; `demand_at_base` (tick = base) is auto's in-day input;
   `projected_over_budget` (state > quota) is the sensor's `over_budget`.
@@ -288,7 +295,8 @@ Key methods:
   - paced — `_paced_cycle`: `polling.paced_interval` on `quota − used −
     reserve`, reserve = `polling.paced_reserve` = max(C2C slow retries left
     today `polling.known_c2c_calls`, other calls ahead `polling.other_calls_ahead`
-    via `_other_calls_ahead`, the same estimate as the forward projection),
+    via `_other_calls_ahead`, the same estimate as the forward projection; on
+    the upgrade day it is 0, so the reserve is the known C2C retries),
     frozen floor shared
     (`polling.frozen_threshold`), `update_interval` = the tick (not in Cool
     Down); zones due by `polling.is_due`. Cool Down recovery restores the tick

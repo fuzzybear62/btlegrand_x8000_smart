@@ -3,6 +3,17 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- *Paced* no longer freezes, with calls still left, on the day this version
+  is installed over an earlier one (1.6.2 and before). Status reads were counted only from the upgrade,
+  so the earlier reads looked like other calls and the reserve exceeded the
+  remaining budget. The other calls ahead are now used only when status reads
+  have been counted since 00:00 UTC; otherwise, until the next reset, the
+  reserve is the scheduled C2C slow retries (as in 1.6.1) and *Projected Daily
+  Calls* leaves the other calls out.
+
 ## [1.6.2] - 2026-11-30
 
 ### Added

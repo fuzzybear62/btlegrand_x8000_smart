@@ -14,6 +14,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from .polling import counted_status_reads, new_day_usage_stats
 from .auth import (
     TokenInvalidGrantError,
     TokenTransientError,
@@ -28,6 +29,7 @@ from .const import (
     DOMAIN,
     FRONT_DOOR_BLOCK_MESSAGE,
     PLANT_ID_LOG_SUFFIX_LEN,
+    STATUS_READS_KEY,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -211,13 +213,8 @@ STORAGE_MINOR_VERSION = 2
 # total calls + this offset (the coordinator adds W x elapsed / base each cycle
 # and subtracts the calls its status reads spent). Reset with the counters.
 BASE_DEMAND_OFFSET_KEY = "base_demand_offset"
-# usage_stats key of the calls spent by status reads this quota day (retries
-# included), counted by the coordinator; the forward projection takes them out
-# of the total to get the rate of the other calls. Reset with the counters.
-# Not a store shape change (no minor bump, ENG-12): "stats" is a free dict
-# (it already holds one key per device id) and every key is read with a
-# default, so 1.2 data without it reads 0 and older code keeps it untouched.
-STATUS_READS_KEY = "status_reads"
+# usage_stats keys of the status reads (STATUS_READS_KEY and its full-day
+# marker) live in const.py, next to their store-version note (ENG-12).
 SAVE_DELAY = 60  # Seconds to wait before writing to disk (Debounce)
 
 class _UsageStore(Store):
@@ -366,7 +363,10 @@ class X8000Api:
         # We now track a dictionary instead of a single integer.
         # "total": Global sum of calls.
         # "thermostat_id": Specific calls for that device.
-        self.usage_stats = {"total": 0}
+        # A fresh store starts call_count and status reads together, so the
+        # day counts as fully counted (new_day_usage_stats); a restored day
+        # replaces this dict in _load_usage_data.
+        self.usage_stats = new_day_usage_stats()
         
         # Quota day (UTC) the stats belong to; drives the daily reset.
         self._current_tracking_date = quota_day()
@@ -455,9 +455,14 @@ class X8000Api:
         self._save_usage_data()
 
     @property
-    def status_read_count(self) -> int:
-        """Calls spent by status reads this quota day (persisted, resets at 00:00 UTC)."""
-        return self.usage_stats.get(STATUS_READS_KEY, 0)
+    def status_read_count(self) -> int | None:
+        """Calls spent by status reads this quota day, None when not fully counted.
+
+        Persisted, resets at 00:00 UTC. None on a day not counted from its
+        start (the upgrade day, polling.counted_status_reads): the coordinator
+        then treats the other calls ahead as unknown.
+        """
+        return counted_status_reads(self.usage_stats)
 
     def add_status_reads(self, calls: int) -> None:
         """Count calls spent by status reads (the coordinator's _read_status)."""
@@ -538,7 +543,7 @@ class X8000Api:
                         )
                     else:
                         self.yesterday_base_demand = None
-                    self.usage_stats = {"total": 0}
+                    self.usage_stats = new_day_usage_stats()
                     self._current_tracking_date = today
                     _LOGGER.debug("New day detected (Stored: %s, Today: %s). Resetting API stats.", stored_date, today)
         except Exception as e:
@@ -576,7 +581,7 @@ class X8000Api:
                 self.yesterday_base_demand = self.base_demand_today
             else:
                 self.yesterday_base_demand = None
-            self.usage_stats = {"total": 0}
+            self.usage_stats = new_day_usage_stats()
             self._current_tracking_date = today
             # Trigger immediate save to update the date on disk
             self._save_usage_data()

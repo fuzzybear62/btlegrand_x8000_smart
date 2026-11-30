@@ -32,6 +32,8 @@ from .const import (
     PACED_DUE_TOLERANCE,
     PASSIVE_MODES,
     PROJECTION_MIN_DAY_FRACTION,
+    STATUS_READS_FULL_DAY_KEY,
+    STATUS_READS_KEY,
 )
 
 
@@ -97,22 +99,50 @@ def linear_projection(used: int, day_fraction: float) -> int:
     return round(used / day_fraction)
 
 
+def new_day_usage_stats() -> dict:
+    """Daily usage stats of a quota day whose counters start now, together.
+
+    Every reset of the usage store (00:00 UTC, a finished stored day, a fresh
+    store) creates the dict here, so call_count and status reads both count
+    from zero and the full-day marker holds (const.STATUS_READS_FULL_DAY_KEY).
+    """
+    return {"total": 0, STATUS_READS_FULL_DAY_KEY: True}
+
+
+def counted_status_reads(stats: dict) -> int | None:
+    """Status-read calls of the quota day, or None when not counted from its start.
+
+    Without the full-day marker (the day began under code that did not count
+    status reads, e.g. the upgrade day) the count misses the earlier reads, so
+    total - status reads is not the other calls (user decision D1, 30-11).
+    """
+    if not stats.get(STATUS_READS_FULL_DAY_KEY):
+        return None
+    return stats.get(STATUS_READS_KEY, 0)
+
+
 def other_calls_ahead(
-    used: int, status_reads: int, elapsed: timedelta, time_left: timedelta
+    used: int, status_reads: int | None, elapsed: timedelta, time_left: timedelta
 ) -> float:
     """Calls other than status reads (commands, token, C2C) still due today.
 
     Their rate so far, (used - status reads) / elapsed, held until 00:00 UTC.
     The elapsed time is floored at OTHER_CALLS_MIN_ELAPSED (first-hour noise,
-    and no division by zero at the start of the day).
+    and no division by zero at the start of the day). ``status_reads`` None
+    (not counted since 00:00 UTC, counted_status_reads) makes the estimate
+    unknown: 0, so the paced reserve falls back to the known C2C retries and
+    the projections leave the other calls out until the next quota day
+    (user decision D1, 30-11, the 1.6.1 behaviour).
     """
+    if status_reads is None:
+        return 0.0
     other = max(0, used - status_reads)
     return other * (time_left / max(elapsed, OTHER_CALLS_MIN_ELAPSED))
 
 
 def forward_projection(
     used: int,
-    status_reads: int,
+    status_reads: int | None,
     elapsed: timedelta,
     time_left: timedelta,
     weight: float,

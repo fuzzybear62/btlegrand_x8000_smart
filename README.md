@@ -387,7 +387,10 @@ which is the behaviour described above; *Off* disables the adaptive polling).
   not status reads still due today: the larger of the scheduled C2C slow retries and
   the *other calls ahead* of **Projected Daily Calls** (commands, token, C2C at
   today's rate; the larger, not the sum, because that rate already holds the C2C
-  calls made so far). So a Paced day ends on the quota, not above it. Passive zones are
+  calls made so far). So a Paced day ends on the quota, not above it. On the day of
+  the upgrade to this version from an earlier one the other calls ahead are unknown (see
+  **Projected Daily Calls**), so until 00:00 UTC the reserve is the scheduled C2C
+  slow retries only. Passive zones are
   read every `M`-th tick. There are no Economy / Survival tiers: a command or a
   retry raises `I` a little for the rest of the day. The Frozen floor is the same as
   Tiered's (and `B ≤ 0` freezes too). The tick is never shorter than the Update
@@ -572,6 +575,9 @@ The calls the quota day will end with at the current pace, projected forward to 
 - *other calls ahead* = the rate so far of the calls that are not status reads
   (commands, token, C2C) held until 00:00 UTC; in roughly the first hour of the day
   the rate is taken over that hour, so a couple of start-up calls do not explode.
+  The rate needs the status reads counted since 00:00 UTC: on the day you upgrade
+  to this version from an earlier one they are not, so until the next 00:00 UTC reset the
+  other calls ahead are left out (taken as 0) and the projection reads lower.
 
 This is the **single best gauge of real effectiveness**: it reacts as soon as zones
 are switched on or off, instead of waiting for the calls to pile up. Attributes:
