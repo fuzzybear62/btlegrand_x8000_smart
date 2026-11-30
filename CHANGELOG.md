@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.6.1] - 2026-11-30
 
 ### Added
 - **Active Thermostats** diagnostic sensor on the *BtLegrand Service* device:
