@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.6.3] - 2026-11-30
 
 ### Fixed
 - *Paced* no longer freezes, with calls still left, on the day this version
